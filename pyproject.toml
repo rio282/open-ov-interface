@@ -1,0 +1,22 @@
+[project]
+name = "ov-parsing-test"
+version = "0.1.0"
+description = "Add your description here"
+authors = [
+    { name = "Rio Bérénos", email = "r.berenos@hotmail.com" }
+]
+requires-python = ">=3.12"
+dependencies = [
+    "requests",
+    "gtfs-realtime-bindings",
+    "fastapi",
+    "uvicorn[standard]",
+    "tzdata",
+]
+
+[project.scripts]
+ov-parsing-test = "ov_parsing_test:main"
+
+[build-system]
+requires = ["uv_build>=0.13.6,<0.14.0"]
+build-backend = "uv_build"
