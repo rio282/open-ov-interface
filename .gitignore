@@ -196,3 +196,4 @@ dbt_packages/
 logs/
 
 *.db
+*.zip
