@@ -2,7 +2,7 @@
 <project version="4">
   <component name="ProjectModuleManager">
     <modules>
-      <module fileurl="file://$PROJECT_DIR$/.idea/ov-parsing-test.iml" filepath="$PROJECT_DIR$/.idea/ov-parsing-test.iml" />
+      <module fileurl="file://$PROJECT_DIR$/.idea/open-ov-interface.iml" filepath="$PROJECT_DIR$/.idea/open-ov-interface.iml" />
     </modules>
   </component>
 </project>

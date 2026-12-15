@@ -1,7 +1,7 @@
 [project]
-name = "ov-parsing-test"
+name = "open-ov-interface"
 version = "0.1.0"
-description = "Add your description here"
+description = "Custom interface for ovapi.nl"
 authors = [
     { name = "Rio Bérénos", email = "r.berenos@hotmail.com" }
 ]
@@ -15,7 +15,7 @@ dependencies = [
 ]
 
 [project.scripts]
-ov-parsing-test = "ov_parsing_test:main"
+open-ov-interface = "open_ov_interface:main"
 
 [build-system]
 requires = ["uv_build>=0.13.6,<0.14.0"]
