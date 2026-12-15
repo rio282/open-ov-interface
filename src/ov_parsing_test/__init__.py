@@ -8,6 +8,7 @@ Usage:
 """
 import argparse
 import logging
+from dotenv import load_dotenv
 
 try:  # Package execution: python -m ovapi
     from . import api
@@ -16,6 +17,7 @@ except ImportError:  # Direct execution from the package directory
     import api
     from builder import DB_FILE, build_database
 
+load_dotenv()
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="OVapi GTFS API and optional web UI")

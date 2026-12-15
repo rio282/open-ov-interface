@@ -447,3 +447,7 @@ def departures(
             "earlier_available": earlier_exists,
             "next_before_epoch": page[0]["departure_epoch"] if page else None,
             "timezone": "Europe/Amsterdam", "realtime": trip_updates.status()}
+
+@app.get("/api/realtime/status")
+def realtime_status():
+    return trip_updates.status()
