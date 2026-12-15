@@ -7,9 +7,27 @@
   <script src="https://cdn.tailwindcss.com"></script>
   <style>
     body { background: radial-gradient(ellipse at top, #1e3a5f 0%, #0b1220 55%, #070b13 100%); }
-    .suggestion { display:block; width:100%; text-align:left; }
-    .suggestion:hover, .suggestion:focus { background:#1e40af; outline:none; }
+    .suggestion { display:block; width:100%; text-align:left; transition: background-color .16s ease, transform .16s ease; animation: menuIn .18s ease both; }
+    .suggestion:hover, .suggestion:focus { background:#1e40af; outline:none; transform:translateX(3px); }
     input:disabled { opacity:.45; cursor:not-allowed; }
+    input, select { transition: border-color .18s ease, box-shadow .18s ease, background-color .18s ease; }
+    button { transition: transform .16s ease, background-color .16s ease, border-color .16s ease, box-shadow .16s ease, opacity .16s ease; }
+    button:not(:disabled):hover { transform:translateY(-1px); }
+    button:not(:disabled):active { transform:translateY(0) scale(.985); }
+    main > section { animation: pageIn .55s cubic-bezier(.2,.7,.2,1) both; }
+    #searchSection:not(.hidden), #departureSection:not(.hidden), #selectedStop:not(.hidden) { animation: sectionIn .32s cubic-bezier(.2,.7,.2,1) both; }
+    #stopSuggestions:not(.hidden) { animation: menuIn .16s ease both; transform-origin:top; }
+    #earlierResults:not(.hidden) { animation: sectionIn .3s ease both; }
+    .departure-row { animation: rowIn .32s cubic-bezier(.2,.7,.2,1) both; }
+    #departureDivider:not(.hidden) { animation: dividerIn .35s ease both; }
+    @keyframes pageIn { from { opacity:0; transform:translateY(10px); } to { opacity:1; transform:translateY(0); } }
+    @keyframes sectionIn { from { opacity:0; transform:translateY(9px); } to { opacity:1; transform:translateY(0); } }
+    @keyframes menuIn { from { opacity:0; transform:translateY(-5px) scaleY(.98); } to { opacity:1; transform:translateY(0) scaleY(1); } }
+    @keyframes rowIn { from { opacity:0; transform:translateY(7px); } to { opacity:1; transform:translateY(0); } }
+    @keyframes dividerIn { from { opacity:0; } to { opacity:1; } }
+    @media (prefers-reduced-motion: reduce) {
+      *, *::before, *::after { animation-duration:.01ms !important; animation-iteration-count:1 !important; scroll-behavior:auto !important; transition-duration:.01ms !important; }
+    }
   </style>
 </head>
 <body class="min-h-screen text-slate-100 antialiased">
@@ -205,7 +223,8 @@
   }
   function addDepartureRow(item, targetId='departureResults') {
     const row = document.createElement('div');
-    row.className = 'grid grid-cols-[76px_54px_minmax(0,1fr)] items-center gap-3 border-b border-slate-800 px-4 py-4 last:border-b-0 sm:grid-cols-[90px_64px_minmax(0,1fr)_auto]';
+    row.className = 'departure-row grid grid-cols-[76px_54px_minmax(0,1fr)] items-center gap-3 border-b border-slate-800 px-4 py-4 last:border-b-0 sm:grid-cols-[90px_64px_minmax(0,1fr)_auto]';
+    row.style.animationDelay = `${Math.min(requireElement(targetId).children.length, 10) * 35}ms`;
     const time = document.createElement('div');
     time.className = 'text-2xl font-bold tabular-nums tracking-tight text-white';
     time.textContent = item.departure_time_display;
