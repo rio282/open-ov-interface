@@ -93,6 +93,39 @@
           <div id="departureResults" class="overflow-hidden rounded-xl border border-slate-700 bg-slate-950/60"></div>
         </section>
       </div>
+      <details id="devOptions" class="mt-7 rounded-xl border border-slate-700 bg-slate-950/70">
+        <summary class="cursor-pointer select-none px-4 py-3 text-sm font-semibold text-slate-300 hover:text-white">Developer options · API request details</summary>
+        <div class="space-y-4 border-t border-slate-800 p-4">
+          <p class="text-xs leading-5 text-slate-400">Use these values to reproduce the requests directly against the API. Values update when you select a stop or search departures.</p>
+          <div>
+            <h3 class="mb-2 text-xs font-bold uppercase tracking-wider text-blue-300">Selected stop</h3>
+            <pre id="devStopJson" class="overflow-x-auto rounded-lg bg-slate-900 p-3 text-xs text-slate-300">No stop selected.</pre>
+          </div>
+          <div>
+            <h3 class="mb-2 text-xs font-bold uppercase tracking-wider text-blue-300">Stop lookup request</h3>
+            <pre id="devStopsRequest" class="overflow-x-auto whitespace-pre-wrap break-all rounded-lg bg-slate-900 p-3 text-xs text-slate-300">GET /api/stops?q=...&amp;limit=50</pre>
+          </div>
+          <div>
+            <div class="mb-2 flex flex-wrap items-center justify-between gap-2">
+              <h3 class="text-xs font-bold uppercase tracking-wider text-blue-300">Departure request</h3>
+              <button id="copyDepartureCurl" type="button" class="rounded-lg border border-slate-600 px-3 py-1.5 text-xs font-semibold text-slate-200 hover:bg-slate-800">Copy cURL</button>
+            </div>
+            <pre id="devDepartureRequest" class="overflow-x-auto whitespace-pre-wrap break-all rounded-lg bg-slate-900 p-3 text-xs text-slate-300">Select a stop to generate the request.</pre>
+            <pre id="devDepartureCurl" class="mt-2 overflow-x-auto whitespace-pre-wrap break-all rounded-lg bg-slate-900 p-3 text-xs text-slate-400"># Select a stop first</pre>
+          </div>
+          <div>
+            <h3 class="mb-2 text-xs font-bold uppercase tracking-wider text-blue-300">Useful endpoints</h3>
+            <ul class="space-y-1 text-xs text-slate-400">
+              <li><code class="text-slate-200">GET /api/cities</code> — available city filters</li>
+              <li><code class="text-slate-200">GET /api/stops?q=&amp;city=&amp;limit=</code> — searchable departure stops</li>
+              <li><code class="text-slate-200">GET /api/departures?stop_id=</code> — upcoming departures</li>
+              <li><code class="text-slate-200">GET /api/departures?stop_id=&amp;before_epoch=</code> — earlier departures</li>
+              <li><code class="text-slate-200">GET /docs</code> — interactive API documentation</li>
+            </ul>
+          </div>
+          <p id="devCopyStatus" class="text-xs text-emerald-300" role="status" aria-live="polite"></p>
+        </div>
+      </details>
     </section>
     <p class="mt-5 text-center text-xs text-slate-500">Departure times are based on the imported GTFS timetable and service calendar.</p>
   </main>
@@ -117,6 +150,33 @@
   let stopTimer = null;
   let stopRequest = 0;
   let departureFilters = null;
+
+  function updateDevOptions() {
+    const stopJson = $('devStopJson');
+    const stopsRequest = $('devStopsRequest');
+    const departureRequest = $('devDepartureRequest');
+    const departureCurl = $('devDepartureCurl');
+    if (!stopJson || !stopsRequest || !departureRequest || !departureCurl) return;
+    stopJson.textContent = selectedStop ? JSON.stringify(selectedStop, null, 2) : 'No stop selected.';
+    const lookup = new URLSearchParams();
+    if (stopInput.value.trim()) lookup.set('q', stopInput.value.trim());
+    if (city.value) lookup.set('city', city.value);
+    lookup.set('limit', '50');
+    stopsRequest.textContent = `GET /api/stops?${lookup.toString()}`;
+    if (!selectedStop) {
+      departureRequest.textContent = 'Select a stop to generate the request.';
+      departureCurl.textContent = '# Select a stop first';
+      return;
+    }
+    const params = new URLSearchParams({ stop_id: selectedStop.stop_id });
+    if (selectedStop.towards_station) params.set('towards_station', selectedStop.towards_station);
+    const relativeUrl = `/api/departures?${params.toString()}`;
+    departureRequest.textContent = `GET ${relativeUrl}`;
+    const origin = window.location.origin;
+    departureCurl.textContent = `curl -G '${origin}/api/departures' \
+  --data-urlencode 'stop_id=${selectedStop.stop_id}'${selectedStop.towards_station ? ` \
+  --data-urlencode 'towards_station=${selectedStop.towards_station}'` : ''}`;
+  }
 
   // Fail with a precise diagnostic instead of a vague null.appendChild error
   // if an outdated/mismatched HTML file is being served.
@@ -190,6 +250,7 @@
     const params = cityParams();
     params.set('q', query);
     params.set('limit', '50');
+    updateDevOptions();
     try {
       const data = await getJSON('/api/stops?' + params.toString());
       if (id !== stopRequest) return;
@@ -220,6 +281,7 @@
       ? `Ready to search departures towards ${stop.towards_station}.`
       : 'Ready to search departures from this stop.';
     resetBoard();
+    updateDevOptions();
   }
   function addDepartureRow(item, targetId='departureResults') {
     const row = document.createElement('div');
@@ -264,6 +326,7 @@
     if (!selectedStop) return;
     departureFilters = { stop_id: selectedStop.stop_id };
     if (selectedStop.towards_station) departureFilters.towards_station = selectedStop.towards_station;
+    updateDevOptions();
     searchButton.disabled = true;
     earlierButton.classList.add('hidden');
     meta.textContent = 'Finding upcoming scheduled departures…';
@@ -318,6 +381,19 @@
   document.addEventListener('click', event => { if (!$('stopField').contains(event.target)) stopSuggestions.classList.add('hidden'); });
   searchButton.addEventListener('click', searchDepartures);
   earlierButton.addEventListener('click', loadEarlier);
+  const copyCurlButton = $('copyDepartureCurl');
+  if (copyCurlButton) copyCurlButton.addEventListener('click', async () => {
+    const text = $('devDepartureCurl')?.textContent || '';
+    try {
+      await navigator.clipboard.writeText(text);
+      $('devCopyStatus').textContent = 'cURL command copied.';
+    } catch (_) {
+      $('devCopyStatus').textContent = 'Clipboard access unavailable. Select and copy the cURL text manually.';
+    }
+  });
+  stopInput.addEventListener('input', updateDevOptions);
+  city.addEventListener('change', updateDevOptions);
+  updateDevOptions();
   loadCities().catch(error => { $('stopHelp').textContent = error.message; });
 })();
 </script>
