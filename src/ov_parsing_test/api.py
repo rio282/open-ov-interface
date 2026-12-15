@@ -9,6 +9,7 @@ from zoneinfo import ZoneInfo
 
 from fastapi import FastAPI, Query, HTTPException
 from fastapi.responses import HTMLResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
 
 BASE_DIR = Path(__file__).resolve().parent
 RESOURCES_DIR = BASE_DIR / "resources"
@@ -20,6 +21,7 @@ WEB_ENABLED = False
 AMSTERDAM_TZ = ZoneInfo("Europe/Amsterdam")
 MODE_NAMES = {0: "Tram", 1: "Metro", 2: "Rail", 3: "Bus", 4: "Ferry", 5: "Cable tram", 6: "Gondola", 7: "Funicular"}
 log = logging.getLogger("ovapi.api")
+
 
 def ensure_trip_ends(conn):
     """Create the terminal-stop lookup once for older databases."""
@@ -33,16 +35,18 @@ def ensure_trip_ends(conn):
         if not exists:
             log.info("Creating one-time trip terminal-stop index; first startup may take a little while...")
             conn.execute("""CREATE TABLE trip_ends AS
-                SELECT st.trip_id, st.stop_id
-                FROM stop_times st
-                JOIN (SELECT trip_id, MAX(stop_sequence) AS max_sequence
-                      FROM stop_times GROUP BY trip_id) last
-                  ON last.trip_id=st.trip_id AND last.max_sequence=st.stop_sequence
-            """)
+            SELECT st.trip_id, st.stop_id
+            FROM stop_times st
+                     JOIN (SELECT trip_id, MAX(stop_sequence) AS max_sequence
+                           FROM stop_times
+                           GROUP BY trip_id) last
+                          ON last.trip_id = st.trip_id AND last.max_sequence = st.stop_sequence
+                         """)
             conn.execute("CREATE UNIQUE INDEX idx_trip_ends_trip ON trip_ends(trip_id)")
             conn.commit()
             log.info("Trip terminal-stop lookup is ready")
         _TRIP_ENDS_READY = True
+
 
 def db_conn():
     if not DB_FILE.exists():
@@ -54,7 +58,11 @@ def db_conn():
 
 
 app = FastAPI(title="OVapi Departure Search", version="4.0")
-
+app.mount(
+    "/assets",
+    StaticFiles(directory=ASSETS_DIR),
+    name="assets"
+)
 
 @app.get("/")
 def home():
@@ -87,7 +95,8 @@ def stop_city_clause(city: Optional[str], alias: str = "s"):
 @app.get("/api/cities")
 def cities():
     with db_conn() as conn:
-        rows = conn.execute("SELECT city, COUNT(*) AS stop_count FROM stops WHERE city IS NOT NULL AND TRIM(city)<>'' GROUP BY city ORDER BY city COLLATE NOCASE").fetchall()
+        rows = conn.execute(
+            "SELECT city, COUNT(*) AS stop_count FROM stops WHERE city IS NOT NULL AND TRIM(city)<>'' GROUP BY city ORDER BY city COLLATE NOCASE").fetchall()
     return {"count": len(rows), "cities": [dict(r) for r in rows]}
 
 
@@ -142,7 +151,9 @@ def stop_options(q: str = Query("", max_length=100), city: Optional[str] = None,
                 )
                 WHERE rn=1
             """, stop_ids).fetchall()
-            directions = {r["stop_id"]: {"towards_stop_id": r["towards_stop_id"], "towards_station": r["towards_station"], "direction_id": r["direction_id"]} for r in direction_rows}
+            directions = {
+                r["stop_id"]: {"towards_stop_id": r["towards_stop_id"], "towards_station": r["towards_station"],
+                               "direction_id": r["direction_id"]} for r in direction_rows}
         else:
             directions = {}
     result_stops = []
@@ -157,7 +168,8 @@ def stop_options(q: str = Query("", max_length=100), city: Optional[str] = None,
 
 
 def stop_trip_filter(stop_id: str):
-    return "EXISTS (SELECT 1 FROM stop_times at_stop WHERE at_stop.trip_id=t.trip_id AND at_stop.stop_id=? AND COALESCE(at_stop.pickup_type,'0') <> '1')", [stop_id]
+    return "EXISTS (SELECT 1 FROM stop_times at_stop WHERE at_stop.trip_id=t.trip_id AND at_stop.stop_id=? AND COALESCE(at_stop.pickup_type,'0') <> '1')", [
+        stop_id]
 
 
 def trip_end_cte():
@@ -178,8 +190,10 @@ def line_options(stop_id: str = Query(..., min_length=1)):
     result = []
     for row in rows:
         item = dict(row)
-        try: rt = int(item.get("route_type") or -1)
-        except (TypeError, ValueError): rt = -1
+        try:
+            rt = int(item.get("route_type") or -1)
+        except (TypeError, ValueError):
+            rt = -1
         item["mode"] = MODE_NAMES.get(rt, f"Type {rt}")
         result.append(item)
     return {"count": len(result), "lines": result}
@@ -232,8 +246,10 @@ def routes_for_destination(stop_id: str = Query(..., min_length=1), destination:
     result = []
     for row in rows:
         item = dict(row)
-        try: rt = int(item.get("route_type") or -1)
-        except (TypeError, ValueError): rt = -1
+        try:
+            rt = int(item.get("route_type") or -1)
+        except (TypeError, ValueError):
+            rt = -1
         item["mode"] = MODE_NAMES.get(rt, f"Type {rt}")
         result.append(item)
     return {"count": len(result), "lines": result}
@@ -242,11 +258,14 @@ def routes_for_destination(stop_id: str = Query(..., min_length=1), destination:
 def active_services(conn, service_date: date):
     ymd = service_date.strftime("%Y%m%d")
     weekday_col = ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"][service_date.weekday()]
-    rows = conn.execute(f"SELECT service_id FROM calendar WHERE {weekday_col}='1' AND start_date<=? AND end_date>=?", (ymd, ymd)).fetchall()
+    rows = conn.execute(f"SELECT service_id FROM calendar WHERE {weekday_col}='1' AND start_date<=? AND end_date>=?",
+                        (ymd, ymd)).fetchall()
     active = {r[0] for r in rows}
     for row in conn.execute("SELECT service_id, exception_type FROM calendar_dates WHERE date=?", (ymd,)).fetchall():
-        if str(row["exception_type"]) == "1": active.add(row["service_id"])
-        elif str(row["exception_type"]) == "2": active.discard(row["service_id"])
+        if str(row["exception_type"]) == "1":
+            active.add(row["service_id"])
+        elif str(row["exception_type"]) == "2":
+            active.discard(row["service_id"])
     # Some feeds provide only calendar_dates. This correctly handles those dates.
     return active
 
@@ -263,7 +282,9 @@ def gtfs_seconds(value: Optional[str]):
 
 
 # Direction-specific departure filtering: supplied by the selected stop autocomplete entry.
-def departure_rows_for_date(conn, service_date: date, stop_id: str, route_id: Optional[str], destination: Optional[str], towards_station: Optional[str], towards_stop_id: Optional[str], direction_id: Optional[str]):
+def departure_rows_for_date(conn, service_date: date, stop_id: str, route_id: Optional[str], destination: Optional[str],
+                            towards_station: Optional[str], towards_stop_id: Optional[str],
+                            direction_id: Optional[str]):
     services = active_services(conn, service_date)
     if not services:
         return []
@@ -314,8 +335,10 @@ def departure_rows_for_date(conn, service_date: date, stop_id: str, route_id: Op
         item["departure_iso"] = departure_dt.isoformat()
         item["departure_time_display"] = departure_dt.strftime("%H:%M")
         item["service_date"] = service_date.isoformat()
-        try: rt = int(item.get("route_type") or -1)
-        except (TypeError, ValueError): rt = -1
+        try:
+            rt = int(item.get("route_type") or -1)
+        except (TypeError, ValueError):
+            rt = -1
         item["mode"] = MODE_NAMES.get(rt, f"Type {rt}")
         result.append(item)
     return result
@@ -323,28 +346,31 @@ def departure_rows_for_date(conn, service_date: date, stop_id: str, route_id: Op
 
 @app.get("/api/departures")
 def departures(
-    stop_id: str = Query(..., min_length=1),
-    route_id: Optional[str] = None,
-    destination: Optional[str] = None,
-    towards_station: Optional[str] = None,
-    towards_stop_id: Optional[str] = None,
-    direction_id: Optional[str] = None,
-    limit: int = Query(12, ge=1, le=100),
-    before_epoch: Optional[int] = None,
+        stop_id: str = Query(..., min_length=1),
+        route_id: Optional[str] = None,
+        destination: Optional[str] = None,
+        towards_station: Optional[str] = None,
+        towards_stop_id: Optional[str] = None,
+        direction_id: Optional[str] = None,
+        limit: int = Query(12, ge=1, le=100),
+        before_epoch: Optional[int] = None,
 ):
     now = datetime.now(AMSTERDAM_TZ)
     today = now.date()
     with db_conn() as conn:
-        stop = conn.execute("SELECT stop_id, stop_name, city, platform_code FROM stops WHERE stop_id=?", (stop_id,)).fetchone()
+        stop = conn.execute("SELECT stop_id, stop_name, city, platform_code FROM stops WHERE stop_id=?",
+                            (stop_id,)).fetchone()
         if not stop:
             raise HTTPException(status_code=404, detail="Departure stop not found")
         # Upcoming board spans the next seven service dates. Earlier pages are limited to today.
         dates = [today] if before_epoch is not None else [today + timedelta(days=i) for i in range(8)]
         all_rows = []
         for service_date in dates:
-            all_rows.extend(departure_rows_for_date(conn, service_date, stop_id, route_id, destination, towards_station, towards_stop_id, direction_id))
+            all_rows.extend(departure_rows_for_date(conn, service_date, stop_id, route_id, destination, towards_station,
+                                                    towards_stop_id, direction_id))
     if before_epoch is not None:
-        candidates = [x for x in all_rows if x["departure_epoch"] < before_epoch and x["departure_epoch"] < int(now.timestamp())]
+        candidates = [x for x in all_rows if
+                      x["departure_epoch"] < before_epoch and x["departure_epoch"] < int(now.timestamp())]
         candidates.sort(key=lambda x: x["departure_epoch"], reverse=True)
         page = candidates[:limit]
         has_more = len(candidates) > limit
@@ -354,9 +380,9 @@ def departures(
     candidates = [x for x in all_rows if x["departure_epoch"] >= int(now.timestamp())]
     candidates.sort(key=lambda x: x["departure_epoch"])
     page = candidates[:limit]
-    earlier_exists = any(x["departure_epoch"] < int(now.timestamp()) and x["service_date"] == today.isoformat() for x in all_rows)
+    earlier_exists = any(
+        x["departure_epoch"] < int(now.timestamp()) and x["service_date"] == today.isoformat() for x in all_rows)
     return {"stop": dict(stop), "departures": page, "count": len(page),
             "earlier_available": earlier_exists,
             "next_before_epoch": page[0]["departure_epoch"] if page else None,
             "timezone": "Europe/Amsterdam"}
-

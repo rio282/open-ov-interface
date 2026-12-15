@@ -8,6 +8,8 @@ import zipfile
 from pathlib import Path
 from typing import Optional
 
+import requests
+
 BASE_DIR = Path(__file__).resolve().parent
 RESOURCES_DIR = BASE_DIR / "resources"
 RESOURCES_DIR.mkdir(exist_ok=True)
@@ -92,6 +94,7 @@ CREATE INDEX idx_stops_name ON stops(stop_name);
 CREATE INDEX idx_stops_city ON stops(city);
 CREATE INDEX idx_calendar_dates_date ON calendar_dates(date);
 """
+
 
 def download_gtfs():
     if ZIP_FILE.exists() and ZIP_FILE.stat().st_size > 1_000_000:
@@ -199,7 +202,8 @@ def build_database(force=False):
                 ))
                 if len(batch) >= BATCH_SIZE:
                     conn.executemany("INSERT OR REPLACE INTO routes VALUES (?,?,?,?,?,?,?,?,?)", batch)
-                    route_count += len(batch); batch.clear()
+                    route_count += len(batch);
+                    batch.clear()
             if batch:
                 conn.executemany("INSERT OR REPLACE INTO routes VALUES (?,?,?,?,?,?,?,?,?)", batch)
                 route_count += len(batch)
@@ -213,7 +217,8 @@ def build_database(force=False):
                               row.get("trip_short_name", ""), row.get("shape_id", "")))
                 if len(batch) >= BATCH_SIZE:
                     conn.executemany("INSERT OR REPLACE INTO trips VALUES (?,?,?,?,?,?,?)", batch)
-                    trip_count += len(batch); batch.clear()
+                    trip_count += len(batch);
+                    batch.clear()
             if batch:
                 conn.executemany("INSERT OR REPLACE INTO trips VALUES (?,?,?,?,?,?,?)", batch)
                 trip_count += len(batch)
@@ -223,12 +228,14 @@ def build_database(force=False):
             batch, stop_count = [], 0
             for row in rows_from_zip(archive, "stops.txt") or []:
                 batch.append((row.get("stop_id", ""), row.get("stop_code", ""), row.get("stop_name", ""),
-                              row.get("stop_desc", ""), safe_float(row.get("stop_lat")), safe_float(row.get("stop_lon")),
+                              row.get("stop_desc", ""), safe_float(row.get("stop_lat")),
+                              safe_float(row.get("stop_lon")),
                               row.get("zone_id", ""), row.get("location_type", ""), row.get("parent_station", ""),
                               row.get("platform_code", ""), get_city_field(row)))
                 if len(batch) >= BATCH_SIZE:
                     conn.executemany("INSERT OR REPLACE INTO stops VALUES (?,?,?,?,?,?,?,?,?,?,?)", batch)
-                    stop_count += len(batch); batch.clear()
+                    stop_count += len(batch);
+                    batch.clear()
             if batch:
                 conn.executemany("INSERT OR REPLACE INTO stops VALUES (?,?,?,?,?,?,?,?,?,?,?)", batch)
                 stop_count += len(batch)
@@ -246,7 +253,8 @@ def build_database(force=False):
                               row.get("pickup_type", ""), row.get("drop_off_type", "")))
                 if len(batch) >= BATCH_SIZE:
                     conn.executemany("INSERT OR REPLACE INTO stop_times VALUES (?,?,?,?,?,?,?)", batch)
-                    stop_time_count += len(batch); batch.clear()
+                    stop_time_count += len(batch);
+                    batch.clear()
                     if stop_time_count and stop_time_count % 1_000_000 == 0:
                         log.info("Imported %s stop-time rows", stop_time_count)
             if batch:
@@ -258,7 +266,8 @@ def build_database(force=False):
             batch = []
             for row in rows_from_zip(archive, "calendar.txt") or []:
                 batch.append(tuple(row.get(k, "") for k in (
-                    "service_id", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday", "start_date", "end_date")))
+                    "service_id", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday",
+                    "start_date", "end_date")))
             if batch:
                 conn.executemany("INSERT OR REPLACE INTO calendar VALUES (?,?,?,?,?,?,?,?,?,?)", batch)
 
@@ -267,7 +276,8 @@ def build_database(force=False):
                 batch.append((row.get("service_id", ""), row.get("date", ""), row.get("exception_type", "")))
                 if len(batch) >= BATCH_SIZE:
                     conn.executemany("INSERT INTO calendar_dates VALUES (?,?,?)", batch)
-                    calendar_date_count += len(batch); batch.clear()
+                    calendar_date_count += len(batch);
+                    batch.clear()
             if batch:
                 conn.executemany("INSERT INTO calendar_dates VALUES (?,?,?)", batch)
                 calendar_date_count += len(batch)
@@ -276,12 +286,13 @@ def build_database(force=False):
         # Materialize each trip's terminal stop once. Runtime searches then join
         # this compact table instead of ranking the entire stop_times table repeatedly.
         conn.execute("""CREATE TABLE trip_ends AS
-            SELECT st.trip_id, st.stop_id
-            FROM stop_times st
-            JOIN (SELECT trip_id, MAX(stop_sequence) AS max_sequence
-                  FROM stop_times GROUP BY trip_id) last
-              ON last.trip_id=st.trip_id AND last.max_sequence=st.stop_sequence
-        """)
+        SELECT st.trip_id, st.stop_id
+        FROM stop_times st
+                 JOIN (SELECT trip_id, MAX(stop_sequence) AS max_sequence
+                       FROM stop_times
+                       GROUP BY trip_id) last
+                      ON last.trip_id = st.trip_id AND last.max_sequence = st.stop_sequence
+                     """)
         conn.execute("CREATE UNIQUE INDEX idx_trip_ends_trip ON trip_ends(trip_id)")
         overrides = load_city_overrides(conn)
         conn.commit()
@@ -300,4 +311,3 @@ def build_database(force=False):
         conn.rollback()
         conn.close()
         raise
-
