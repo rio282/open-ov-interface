@@ -448,6 +448,109 @@ def departures(
             "next_before_epoch": page[0]["departure_epoch"] if page else None,
             "timezone": "Europe/Amsterdam", "realtime": trip_updates.status()}
 
+
+@app.get("/api/concise/departures")
+def concise_departures(
+        stop_id: str = Query(..., min_length=1),
+        direction_id: int = Query(...),
+):
+    """
+    Return the next three departures for a stop and GTFS direction.
+    Includes scheduled and real-time departure information.
+    """
+
+    now = datetime.now(AMSTERDAM_TZ)
+    now_epoch = int(now.timestamp())
+    today = now.date()
+
+    with db_conn() as conn:
+
+        # Verify that the requested stop exists.
+        stop = conn.execute(
+            """
+            SELECT stop_id, stop_name, city, platform_code
+            FROM stops
+            WHERE stop_id = ?
+            """,
+            (stop_id,)
+        ).fetchone()
+
+        if not stop:
+            raise HTTPException(
+                status_code=404,
+                detail="Departure stop not found"
+            )
+
+        # Search today and the following seven service dates.
+        all_rows = []
+
+        for day_offset in range(8):
+            service_date = today + timedelta(days=day_offset)
+
+            all_rows.extend(
+                departure_rows_for_date(
+                    conn=conn,
+                    service_date=service_date,
+                    stop_id=stop_id,
+                    route_id=None,
+                    destination=None,
+                    towards_station=None,
+                    towards_stop_id=None,
+                    direction_id=str(direction_id)
+                )
+            )
+
+    # Keep upcoming departures, including cancelled services,
+    # so the device can display cancellations.
+    upcoming = [
+        item for item in all_rows
+        if item["departure_epoch"] >= now_epoch
+    ]
+
+    # Sort using the scheduled timetable.
+    upcoming.sort(
+        key=lambda item: item["departure_epoch"]
+    )
+
+    # Return only the next three.
+    selected = upcoming[:3]
+
+    results = []
+
+    for item in selected:
+        cancelled = item["realtime_status"] == "cancelled"
+
+        results.append({
+            "destination": item["destination"],
+            "scheduled_epoch": item["scheduled_departure_epoch"],
+            "expected_epoch": item["expected_departure_epoch"],
+            "delay_seconds": item["delay_seconds"],
+            "realtime": item["realtime"],
+            "realtime_status": item["realtime_status"],
+            "cancelled": cancelled
+        })
+
+    # Determine whether the real-time feed has refreshed recently.
+    realtime_status = trip_updates.status()
+
+    last_success_age = realtime_status.get(
+        "last_success_age_seconds"
+    )
+
+    realtime_available = (
+            last_success_age is not None
+            and last_success_age < 180
+    )
+
+    return {
+        "stop_id": stop_id,
+        "direction_id": direction_id,
+        "generated_at": now_epoch,
+        "realtime_available": realtime_available,
+        "departures": results
+    }
+
+
 @app.get("/api/realtime/status")
 def realtime_status():
     return trip_updates.status()
