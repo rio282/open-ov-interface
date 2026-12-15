@@ -6,11 +6,13 @@ import zipfile
 import logging
 from pathlib import Path
 from typing import Optional
+from datetime import datetime, date, timedelta
+from zoneinfo import ZoneInfo
+from threading import Lock
 
 import requests
-from fastapi import FastAPI, Query
+from fastapi import FastAPI, Query, HTTPException
 from fastapi.responses import HTMLResponse
-from contextlib import asynccontextmanager
 
 # Nationwide OVapi GTFS importer + searchable web UI.
 BASE_DIR = Path(__file__).resolve().parent
@@ -20,6 +22,8 @@ DB_FILE = BASE_DIR / "gtfs_nl.db"
 CITY_OVERRIDES_FILE = BASE_DIR / "stop_city_overrides.csv"
 USER_AGENT = "OVapi-GTFS-Explorer/1.0 (local personal project)"
 BATCH_SIZE = 20000
+_TRIP_ENDS_READY = False
+_TRIP_ENDS_LOCK = Lock()
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("gtfs-importer")
@@ -279,6 +283,16 @@ def build_database(force=False):
                 calendar_date_count += len(batch)
             log.info("Imported %s calendar-date exceptions", calendar_date_count)
 
+        # Materialize each trip's terminal stop once. Runtime searches then join
+        # this compact table instead of ranking the entire stop_times table repeatedly.
+        conn.execute("""CREATE TABLE trip_ends AS
+            SELECT st.trip_id, st.stop_id
+            FROM stop_times st
+            JOIN (SELECT trip_id, MAX(stop_sequence) AS max_sequence
+                  FROM stop_times GROUP BY trip_id) last
+              ON last.trip_id=st.trip_id AND last.max_sequence=st.stop_sequence
+        """)
+        conn.execute("CREATE UNIQUE INDEX idx_trip_ends_trip ON trip_ends(trip_id)")
         overrides = load_city_overrides(conn)
         conn.commit()
         # Indexes are created in schema; optimize after bulk import.
@@ -298,131 +312,325 @@ def build_database(force=False):
         raise
 
 
+def ensure_trip_ends(conn):
+    """Create the terminal-stop lookup once for older databases."""
+    global _TRIP_ENDS_READY
+    if _TRIP_ENDS_READY:
+        return
+    with _TRIP_ENDS_LOCK:
+        if _TRIP_ENDS_READY:
+            return
+        exists = conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='trip_ends'").fetchone()
+        if not exists:
+            log.info("Creating one-time trip terminal-stop index; first startup may take a little while...")
+            conn.execute("""CREATE TABLE trip_ends AS
+                SELECT st.trip_id, st.stop_id
+                FROM stop_times st
+                JOIN (SELECT trip_id, MAX(stop_sequence) AS max_sequence
+                      FROM stop_times GROUP BY trip_id) last
+                  ON last.trip_id=st.trip_id AND last.max_sequence=st.stop_sequence
+            """)
+            conn.execute("CREATE UNIQUE INDEX idx_trip_ends_trip ON trip_ends(trip_id)")
+            conn.commit()
+            log.info("Trip terminal-stop lookup is ready")
+        _TRIP_ENDS_READY = True
+
 def db_conn():
     if not DB_FILE.exists():
         raise RuntimeError(f"Database not found: {DB_FILE}. Run: python static_parser_app.py --rebuild")
     conn = sqlite3.connect(DB_FILE, timeout=60)
     conn.row_factory = sqlite3.Row
+    ensure_trip_ends(conn)
     return conn
 
 
-@asynccontextmanager
-async def lifespan(app):
-    yield
-
-app = FastAPI(title="OVapi GTFS Search", version="1.0", lifespan=lifespan)
-
-HTML = r'''<!doctype html>
-<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>OVapi route search</title>
-<style>
-:root{color-scheme:dark;font-family:Inter,system-ui,Arial,sans-serif;background:#10151d;color:#e8edf5}*{box-sizing:border-box}body{margin:0;padding:32px 16px;background:linear-gradient(145deg,#10151d,#172333);min-height:100vh}.wrap{max-width:1050px;margin:auto}.panel{background:#1b2635;border:1px solid #344357;border-radius:16px;padding:24px;box-shadow:0 12px 40px #0003}h1{margin:0 0 8px;font-size:26px}.sub{color:#aab8ca;margin:0 0 24px}.filters{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:14px}label{display:block;color:#b8c5d6;font-size:13px;margin:0 0 7px}input,select{width:100%;padding:12px;border-radius:9px;border:1px solid #46576c;background:#111b28;color:#f3f6fa;font-size:15px}button{margin-top:16px;padding:12px 18px;border:0;border-radius:9px;background:#60a5fa;color:#081321;font-weight:700;font-size:15px;cursor:pointer}button:disabled{opacity:.5}.meta{color:#aab8ca;margin:18px 0 10px}.result{border-top:1px solid #344357;padding:15px 2px;display:grid;grid-template-columns:100px 1fr 1fr;gap:12px;align-items:center}.number{font-size:20px;font-weight:800}.muted{color:#aab8ca;font-size:13px}.dest{font-weight:650}.empty{padding:24px 4px;color:#aab8ca}.error{color:#fca5a5}.tag{display:inline-block;border:1px solid #46576c;border-radius:99px;padding:3px 8px;font-size:12px;color:#c5d3e4;margin-left:6px}@media(max-width:700px){.filters{grid-template-columns:1fr}.result{grid-template-columns:70px 1fr}.result .city{grid-column:2}}
-</style></head><body><main class="wrap"><section class="panel"><h1>OVapi route search</h1><p class="sub">Find public transport routes by line number, destination and city.</p>
-<div class="filters"><div><label for="number">Line number</label><input id="number" placeholder="e.g. 26"></div><div><label for="destination">End destination</label><input id="destination" placeholder="e.g. Amsterdam Centraal"></div><div><label for="city">City</label><select id="city"><option value="">All cities / not specified</option></select></div></div>
-<button id="search">Search routes</button><div id="meta" class="meta">Enter one or more search filters.</div><div id="results"></div></section></main>
-<script>
-const city=document.getElementById('city'), results=document.getElementById('results'), meta=document.getElementById('meta');
-async function loadCities(){try{const r=await fetch('/api/cities');const d=await r.json();for(const c of d.cities){const o=document.createElement('option');o.value=c.city;o.textContent=`${c.city} (${c.stop_count} stops)`;city.appendChild(o)}}catch(e){meta.textContent='Could not load cities: '+e}}
-function esc(s){return String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))}
-async function search(){const p=new URLSearchParams();const n=document.getElementById('number').value.trim(),d=document.getElementById('destination').value.trim();if(n)p.set('number',n);if(d)p.set('destination',d);if(city.value)p.set('city',city.value);meta.textContent='Searching…';results.innerHTML='';try{const r=await fetch('/api/search?'+p);if(!r.ok)throw new Error((await r.json()).detail||r.statusText);const data=await r.json();meta.textContent=`${data.count} matching route/destination combinations`;if(!data.results.length){results.innerHTML='<div class="empty">No matches. Try a broader search.</div>';return}results.innerHTML=data.results.map(x=>`<div class="result"><div class="number">${esc(x.route_number||'—')}<span class="tag">${esc(x.mode)}</span></div><div><div class="dest">${esc(x.destination||'Destination not listed')}</div><div class="muted">${esc(x.agency_name||'Unknown operator')} · ${esc(x.route_long_name||'')}</div></div><div class="city"><div>${esc(x.city||'City not assigned')}</div><div class="muted">${esc(x.city_stop_name||'')}</div></div></div>`).join('')}catch(e){meta.innerHTML='<span class="error">'+esc(e.message)+'</span>'}}
-document.getElementById('search').addEventListener('click',search);for(const id of ['number','destination'])document.getElementById(id).addEventListener('keydown',e=>{if(e.key==='Enter')search()});loadCities();
-</script></body></html>'''
+app = FastAPI(title="OVapi Departure Search", version="4.0")
+AMSTERDAM_TZ = ZoneInfo("Europe/Amsterdam")
+MODE_NAMES = {0: "Tram", 1: "Metro", 2: "Rail", 3: "Bus", 4: "Ferry", 5: "Cable tram", 6: "Gondola", 7: "Funicular"}
 
 
 @app.get("/", response_class=HTMLResponse)
 def home():
-    return HTML
+    html_path = BASE_DIR / "index.html"
+    if not html_path.exists():
+        raise HTTPException(status_code=500, detail="index.html is missing next to static_parser_app.py")
+    return HTMLResponse(html_path.read_text(encoding="utf-8"))
+
+
+def get_destination_expression():
+    return "COALESCE(NULLIF(t.trip_headsign,''), final_stop.stop_name, '')"
+
+
+def stop_city_clause(city: Optional[str], alias: str = "s"):
+    if city and city.strip():
+        return f" AND {alias}.city = ?", [city.strip()]
+    return "", []
 
 
 @app.get("/api/cities")
 def cities():
     with db_conn() as conn:
-        rows = conn.execute("SELECT city, COUNT(*) AS stop_count FROM stops WHERE city IS NOT NULL AND TRIM(city)<>'' GROUP BY city ORDER BY city").fetchall()
+        rows = conn.execute("SELECT city, COUNT(*) AS stop_count FROM stops WHERE city IS NOT NULL AND TRIM(city)<>'' GROUP BY city ORDER BY city COLLATE NOCASE").fetchall()
     return {"count": len(rows), "cities": [dict(r) for r in rows]}
 
 
-@app.get("/api/search")
-def search_routes(
-    number: Optional[str] = Query(None, description="Route/line number"),
-    destination: Optional[str] = Query(None, description="Trip headsign or final stop"),
-    city: Optional[str] = Query(None, description="City assigned to a stop"),
-    limit: int = Query(250, ge=1, le=1000),
-):
-    if not any((number and number.strip(), destination and destination.strip(), city and city.strip())):
-        return {"count": 0, "results": [], "message": "Provide at least one filter."}
-    conditions, params = [], []
-    if number and number.strip():
-        conditions.append("r.route_short_name LIKE ?")
-        params.append(f"%{number.strip()}%")
-    if destination and destination.strip():
-        conditions.append("(COALESCE(NULLIF(t.trip_headsign,''), final_stop.stop_name) LIKE ?)")
-        params.append(f"%{destination.strip()}%")
-    if city and city.strip():
-        conditions.append("EXISTS (SELECT 1 FROM stop_times city_st JOIN stops city_s ON city_s.stop_id=city_st.stop_id WHERE city_st.trip_id=t.trip_id AND city_s.city=?)")
-        params.append(city.strip())
-
-    sql = f"""
-        WITH trip_end AS (
-            SELECT trip_id, stop_id,
-                   ROW_NUMBER() OVER (PARTITION BY trip_id ORDER BY stop_sequence DESC) AS rn
-            FROM stop_times
-        )
-        SELECT r.route_id, r.route_short_name AS route_number, r.route_long_name,
-               r.route_type, r.agency_name, t.trip_id,
-               COALESCE(NULLIF(t.trip_headsign,''), final_stop.stop_name, '') AS destination,
-               city_pick.city AS city, city_pick.stop_name AS city_stop_name
-        FROM trips t
-        JOIN routes r ON r.route_id=t.route_id
-        LEFT JOIN trip_end te ON te.trip_id=t.trip_id AND te.rn=1
-        LEFT JOIN stops final_stop ON final_stop.stop_id=te.stop_id
-        LEFT JOIN (
-            SELECT trip_id, city, stop_name,
-                   ROW_NUMBER() OVER (PARTITION BY trip_id ORDER BY stop_sequence) AS rn
-            FROM stop_times JOIN stops USING(stop_id)
-            WHERE city IS NOT NULL AND TRIM(city)<>''
-        ) city_pick ON city_pick.trip_id=t.trip_id AND city_pick.rn=1
-        WHERE {' AND '.join(conditions)}
-        GROUP BY r.route_id, t.trip_id
-        ORDER BY r.route_short_name, destination, city
-        LIMIT ?
-    """
-    params.append(limit)
+@app.get("/api/stops")
+def stop_options(q: str = Query("", max_length=100), city: Optional[str] = None, limit: int = Query(30, ge=1, le=100)):
+    city_sql, params = stop_city_clause(city)
+    query = q.strip()
+    if query:
+        sql = f"""SELECT stop_id, stop_name, city, platform_code, stop_code
+                  FROM stops s WHERE COALESCE(location_type,'0') IN ('0','')
+                  AND (s.stop_name LIKE ? OR s.stop_code LIKE ? OR s.stop_id LIKE ?) {city_sql}
+                  ORDER BY CASE WHEN s.stop_name LIKE ? THEN 0 ELSE 1 END, s.stop_name COLLATE NOCASE
+                  LIMIT ?"""
+        args = [f"%{query}%", f"%{query}%", f"%{query}%", *params, f"{query}%", limit]
+    else:
+        sql = f"""SELECT stop_id, stop_name, city, platform_code, stop_code
+                  FROM stops s WHERE COALESCE(location_type,'0') IN ('0','') {city_sql}
+                  ORDER BY s.stop_name COLLATE NOCASE LIMIT ?"""
+        args = [*params, limit]
     with db_conn() as conn:
-        rows = conn.execute(sql, params).fetchall()
-    results = []
+        rows = conn.execute(sql, args).fetchall()
+        # Direction-specific stop IDs can share the same public stop name.
+        # Distinguish them by the trip's terminal station, NOT the next stop
+        # in the sequence. This gives labels such as "towards <end station>".
+        stop_ids = [row["stop_id"] for row in rows]
+        if stop_ids:
+            placeholders = ",".join("?" for _ in stop_ids)
+            direction_rows = conn.execute(f"""
+                WITH terminal_counts AS (
+                    SELECT current_st.stop_id,
+                           terminal_stop.stop_name AS towards_station,
+                           COUNT(*) AS trip_count
+                    FROM stop_times current_st
+                    JOIN trip_ends te ON te.trip_id=current_st.trip_id
+                    JOIN stops terminal_stop ON terminal_stop.stop_id=te.stop_id
+                    WHERE current_st.stop_id IN ({placeholders})
+                      AND terminal_stop.stop_name IS NOT NULL
+                      AND TRIM(terminal_stop.stop_name) <> ''
+                    GROUP BY current_st.stop_id, terminal_stop.stop_name
+                )
+                SELECT stop_id, towards_station
+                FROM (
+                    SELECT stop_id, towards_station,
+                           ROW_NUMBER() OVER (
+                               PARTITION BY stop_id
+                               ORDER BY trip_count DESC, towards_station COLLATE NOCASE
+                           ) AS rn
+                    FROM terminal_counts
+                )
+                WHERE rn=1
+            """, stop_ids).fetchall()
+            directions = {r["stop_id"]: r["towards_station"] for r in direction_rows}
+        else:
+            directions = {}
+    result_stops = []
     for row in rows:
         item = dict(row)
-        try:
-            rt = int(item.get("route_type") or -1)
-        except (TypeError, ValueError):
-            rt = -1
-        item["mode"] = {0: "Tram", 1: "Metro", 2: "Rail", 3: "Bus", 4: "Ferry", 5: "Cable tram", 6: "Gondola", 7: "Funicular"}.get(rt, f"Type {rt}")
-        results.append(item)
-    return {"count": len(results), "results": results, "limit": limit}
+        item["towards_station"] = directions.get(item["stop_id"])
+        result_stops.append(item)
+    return {"count": len(result_stops), "stops": result_stops}
+
+
+def stop_trip_filter(stop_id: str):
+    return "EXISTS (SELECT 1 FROM stop_times at_stop WHERE at_stop.trip_id=t.trip_id AND at_stop.stop_id=? AND COALESCE(at_stop.pickup_type,'0') <> '1')", [stop_id]
+
+
+def trip_end_cte():
+    # trip_ends is precomputed once during import (or one-time migration).
+    return "WITH trip_end AS (SELECT trip_id, stop_id, 1 AS rn FROM trip_ends)"
+
+
+@app.get("/api/options/lines")
+def line_options(stop_id: str = Query(..., min_length=1)):
+    exists_sql, params = stop_trip_filter(stop_id)
+    sql = f"""SELECT DISTINCT r.route_id, r.route_short_name AS route_number, r.route_long_name,
+               r.route_type, r.agency_name
+               FROM trips t JOIN routes r ON r.route_id=t.route_id
+               WHERE {exists_sql}
+               ORDER BY r.route_short_name COLLATE NOCASE, r.agency_name"""
+    with db_conn() as conn:
+        rows = conn.execute(sql, params).fetchall()
+    result = []
+    for row in rows:
+        item = dict(row)
+        try: rt = int(item.get("route_type") or -1)
+        except (TypeError, ValueError): rt = -1
+        item["mode"] = MODE_NAMES.get(rt, f"Type {rt}")
+        result.append(item)
+    return {"count": len(result), "lines": result}
+
+
+@app.get("/api/options/destinations")
+def destination_options(stop_id: str = Query(..., min_length=1)):
+    exists_sql, params = stop_trip_filter(stop_id)
+    sql = f"""{trip_end_cte()}
+        SELECT DISTINCT COALESCE(NULLIF(t.trip_headsign,''), final_stop.stop_name, '') AS destination
+        FROM trips t LEFT JOIN trip_end te ON te.trip_id=t.trip_id AND te.rn=1
+        LEFT JOIN stops final_stop ON final_stop.stop_id=te.stop_id
+        WHERE {exists_sql} AND COALESCE(NULLIF(t.trip_headsign,''), final_stop.stop_name, '') <> ''
+        ORDER BY destination COLLATE NOCASE"""
+    with db_conn() as conn:
+        rows = conn.execute(sql, params).fetchall()
+    return {"count": len(rows), "destinations": [dict(r) for r in rows]}
 
 
 @app.get("/api/route/{route_id}/destinations")
-def route_destinations(route_id: str):
+def route_destinations(route_id: str, stop_id: str = Query(..., min_length=1)):
+    exists_sql, params = stop_trip_filter(stop_id)
+    sql = f"""{trip_end_cte()}
+        SELECT COALESCE(NULLIF(t.trip_headsign,''), final_stop.stop_name, '') AS destination,
+               COUNT(DISTINCT t.trip_id) AS trip_count
+        FROM trips t LEFT JOIN trip_end te ON te.trip_id=t.trip_id AND te.rn=1
+        LEFT JOIN stops final_stop ON final_stop.stop_id=te.stop_id
+        WHERE t.route_id=? AND {exists_sql}
+          AND COALESCE(NULLIF(t.trip_headsign,''), final_stop.stop_name, '') <> ''
+        GROUP BY destination ORDER BY destination COLLATE NOCASE"""
     with db_conn() as conn:
-        route = conn.execute("SELECT route_id, route_short_name, route_long_name, agency_name FROM routes WHERE route_id=?", (route_id,)).fetchone()
-        if not route:
-            return {"error": "Route not found"}
-        rows = conn.execute("""
-            SELECT COALESCE(NULLIF(t.trip_headsign,''), last_stop.stop_name, '') AS destination,
-                   COUNT(DISTINCT t.trip_id) AS trip_count
-            FROM trips t
-            LEFT JOIN (SELECT trip_id, stop_id, ROW_NUMBER() OVER(PARTITION BY trip_id ORDER BY stop_sequence DESC) rn FROM stop_times) e
-              ON e.trip_id=t.trip_id AND e.rn=1
-            LEFT JOIN stops last_stop ON last_stop.stop_id=e.stop_id
-            WHERE t.route_id=?
-            GROUP BY destination ORDER BY destination
-        """, (route_id,)).fetchall()
-    return {"route": dict(route), "destinations": [dict(r) for r in rows]}
+        rows = conn.execute(sql, [route_id, *params]).fetchall()
+    return {"destinations": [dict(r) for r in rows]}
+
+
+@app.get("/api/options/routes")
+def routes_for_destination(stop_id: str = Query(..., min_length=1), destination: str = Query(..., min_length=1)):
+    exists_sql, params = stop_trip_filter(stop_id)
+    sql = f"""{trip_end_cte()}
+        SELECT DISTINCT r.route_id, r.route_short_name AS route_number, r.route_long_name,
+               r.route_type, r.agency_name
+        FROM trips t JOIN routes r ON r.route_id=t.route_id
+        LEFT JOIN trip_end te ON te.trip_id=t.trip_id AND te.rn=1
+        LEFT JOIN stops final_stop ON final_stop.stop_id=te.stop_id
+        WHERE {exists_sql}
+          AND COALESCE(NULLIF(t.trip_headsign,''), final_stop.stop_name, '')=?
+        ORDER BY r.route_short_name COLLATE NOCASE, r.agency_name"""
+    with db_conn() as conn:
+        rows = conn.execute(sql, [*params, destination.strip()]).fetchall()
+    result = []
+    for row in rows:
+        item = dict(row)
+        try: rt = int(item.get("route_type") or -1)
+        except (TypeError, ValueError): rt = -1
+        item["mode"] = MODE_NAMES.get(rt, f"Type {rt}")
+        result.append(item)
+    return {"count": len(result), "lines": result}
+
+
+def active_services(conn, service_date: date):
+    ymd = service_date.strftime("%Y%m%d")
+    weekday_col = ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"][service_date.weekday()]
+    rows = conn.execute(f"SELECT service_id FROM calendar WHERE {weekday_col}='1' AND start_date<=? AND end_date>=?", (ymd, ymd)).fetchall()
+    active = {r[0] for r in rows}
+    for row in conn.execute("SELECT service_id, exception_type FROM calendar_dates WHERE date=?", (ymd,)).fetchall():
+        if str(row["exception_type"]) == "1": active.add(row["service_id"])
+        elif str(row["exception_type"]) == "2": active.discard(row["service_id"])
+    # Some feeds provide only calendar_dates. This correctly handles those dates.
+    return active
+
+
+def gtfs_seconds(value: Optional[str]):
+    if not value:
+        return None
+    try:
+        parts = value.split(":")
+        if len(parts) != 3: return None
+        return int(parts[0]) * 3600 + int(parts[1]) * 60 + int(parts[2])
+    except (TypeError, ValueError):
+        return None
+
+
+# Direction-specific departure filtering: supplied by the selected stop autocomplete entry.
+def departure_rows_for_date(conn, service_date: date, stop_id: str, route_id: Optional[str], destination: Optional[str], towards_station: Optional[str]):
+    services = active_services(conn, service_date)
+    if not services:
+        return []
+    placeholders = ",".join("?" for _ in services)
+    filters = [stop_id, *sorted(services)]
+    extra = ""
+    if route_id:
+        extra += " AND r.route_id=?"
+        filters.append(route_id)
+    if destination:
+        extra += " AND COALESCE(NULLIF(t.trip_headsign,''), final_stop.stop_name, '')=?"
+        filters.append(destination)
+    if towards_station:
+        # The selected autocomplete entry represents this terminal direction.
+        # Filter by the actual final stop, not the next stop or trip headsign.
+        extra += " AND final_stop.stop_name=?"
+        filters.append(towards_station)
+    sql = f"""{trip_end_cte()}
+        SELECT st.departure_time, st.arrival_time, st.stop_sequence,
+               r.route_id, r.route_short_name AS route_number, r.route_type, r.route_long_name,
+               r.agency_name, t.trip_id,
+               COALESCE(NULLIF(t.trip_headsign,''), final_stop.stop_name, '') AS destination,
+               s.stop_name AS stop_name, s.platform_code AS platform_code
+        FROM stop_times st JOIN trips t ON t.trip_id=st.trip_id
+        JOIN routes r ON r.route_id=t.route_id
+        JOIN stops s ON s.stop_id=st.stop_id
+        LEFT JOIN trip_end te ON te.trip_id=t.trip_id AND te.rn=1
+        LEFT JOIN stops final_stop ON final_stop.stop_id=te.stop_id
+        WHERE st.stop_id=? AND COALESCE(st.pickup_type,'0') <> '1'
+          AND t.service_id IN ({placeholders}) {extra}
+          AND COALESCE(st.departure_time, st.arrival_time) IS NOT NULL
+        ORDER BY st.departure_time"""
+    result = []
+    for row in conn.execute(sql, filters).fetchall():
+        seconds = gtfs_seconds(row["departure_time"] or row["arrival_time"])
+        if seconds is None: continue
+        departure_dt = datetime.combine(service_date, datetime.min.time(), AMSTERDAM_TZ) + timedelta(seconds=seconds)
+        item = dict(row)
+        item["departure_epoch"] = int(departure_dt.timestamp())
+        item["departure_iso"] = departure_dt.isoformat()
+        item["departure_time_display"] = departure_dt.strftime("%H:%M")
+        item["service_date"] = service_date.isoformat()
+        try: rt = int(item.get("route_type") or -1)
+        except (TypeError, ValueError): rt = -1
+        item["mode"] = MODE_NAMES.get(rt, f"Type {rt}")
+        result.append(item)
+    return result
+
+
+@app.get("/api/departures")
+def departures(
+    stop_id: str = Query(..., min_length=1),
+    route_id: Optional[str] = None,
+    destination: Optional[str] = None,
+    towards_station: Optional[str] = None,
+    limit: int = Query(12, ge=1, le=100),
+    before_epoch: Optional[int] = None,
+):
+    now = datetime.now(AMSTERDAM_TZ)
+    today = now.date()
+    with db_conn() as conn:
+        stop = conn.execute("SELECT stop_id, stop_name, city, platform_code FROM stops WHERE stop_id=?", (stop_id,)).fetchone()
+        if not stop:
+            raise HTTPException(status_code=404, detail="Departure stop not found")
+        # Upcoming board spans the next seven service dates. Earlier pages are limited to today.
+        dates = [today] if before_epoch is not None else [today + timedelta(days=i) for i in range(8)]
+        all_rows = []
+        for service_date in dates:
+            all_rows.extend(departure_rows_for_date(conn, service_date, stop_id, route_id, destination, towards_station))
+    if before_epoch is not None:
+        candidates = [x for x in all_rows if x["departure_epoch"] < before_epoch and x["departure_epoch"] < int(now.timestamp())]
+        candidates.sort(key=lambda x: x["departure_epoch"], reverse=True)
+        page = candidates[:limit]
+        has_more = len(candidates) > limit
+        page.sort(key=lambda x: x["departure_epoch"])
+        return {"stop": dict(stop), "departures": page, "earlier_available": has_more,
+                "next_before_epoch": page[0]["departure_epoch"] if page else None}
+    candidates = [x for x in all_rows if x["departure_epoch"] >= int(now.timestamp())]
+    candidates.sort(key=lambda x: x["departure_epoch"])
+    page = candidates[:limit]
+    earlier_exists = any(x["departure_epoch"] < int(now.timestamp()) and x["service_date"] == today.isoformat() for x in all_rows)
+    return {"stop": dict(stop), "departures": page, "count": len(page),
+            "earlier_available": earlier_exists,
+            "next_before_epoch": page[0]["departure_epoch"] if page else None,
+            "timezone": "Europe/Amsterdam"}
 
 
 if __name__ == "__main__":
     import argparse
-    parser = argparse.ArgumentParser(description="Build nationwide OVapi GTFS database and run its search UI")
+    parser = argparse.ArgumentParser(description="Build nationwide OVapi GTFS database and run its departure search UI")
     parser.add_argument("--rebuild", action="store_true", help="Rebuild the database from the GTFS ZIP")
     parser.add_argument("--import-only", action="store_true", help="Build database and exit without starting web server")
     args = parser.parse_args()
