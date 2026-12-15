@@ -354,7 +354,10 @@ def home():
     html_path = BASE_DIR / "index.html"
     if not html_path.exists():
         raise HTTPException(status_code=500, detail="index.html is missing next to static_parser_app.py")
-    return HTMLResponse(html_path.read_text(encoding="utf-8"))
+    return HTMLResponse(
+        html_path.read_text(encoding="utf-8"),
+        headers={"Cache-Control": "no-store, no-cache, must-revalidate, max-age=0", "Pragma": "no-cache"},
+    )
 
 
 def get_destination_expression():

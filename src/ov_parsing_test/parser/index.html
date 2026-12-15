@@ -61,11 +61,18 @@
             </div>
             <span class="rounded-full border border-slate-700 bg-slate-800 px-3 py-1 text-xs text-slate-300">Scheduled times · Europe/Amsterdam</span>
           </div>
-          <div id="departureResults" class="overflow-hidden rounded-xl border border-slate-700 bg-slate-950/60"></div>
-          <div class="mt-4 flex flex-wrap items-center gap-3">
+          <div class="mb-4 flex flex-wrap items-center gap-3">
             <button id="earlier" type="button" class="hidden rounded-xl border border-slate-600 bg-slate-800 px-5 py-3 text-sm font-semibold text-slate-100 hover:bg-slate-700">See earlier departures</button>
             <p id="earlierMeta" class="text-xs text-slate-500"></p>
           </div>
+          <h3 id="earlierHeading" class="mb-2 hidden text-sm font-semibold text-slate-300">Earlier departures</h3>
+          <div id="earlierResults" class="hidden overflow-hidden rounded-xl border border-slate-700 bg-slate-950/60"></div>
+          <div id="departureDivider" class="hidden my-5 flex items-center gap-3" aria-label="Divider between earlier and upcoming departures">
+            <div class="h-px flex-1 bg-slate-700"></div>
+            <span class="text-xs font-semibold uppercase tracking-wider text-slate-400">Upcoming departures</span>
+            <div class="h-px flex-1 bg-slate-700"></div>
+          </div>
+          <div id="departureResults" class="overflow-hidden rounded-xl border border-slate-700 bg-slate-950/60"></div>
         </section>
       </div>
     </section>
@@ -75,7 +82,12 @@
 <script>
 (() => {
   const $ = id => document.getElementById(id);
-  const city = $('city');
+  const requireElement = id => {
+    const element = $(id);
+    if (!element) throw new Error(`The page is missing the required element #${id}. Make sure index.html is the matching version.`);
+    return element;
+  };
+  const city = requireElement('city');
   const stopInput = $('stopInput');
   const stopSuggestions = $('stopSuggestions');
   const searchButton = $('search');
@@ -87,6 +99,15 @@
   let stopTimer = null;
   let stopRequest = 0;
   let departureFilters = null;
+
+  // Fail with a precise diagnostic instead of a vague null.appendChild error
+  // if an outdated/mismatched HTML file is being served.
+  [
+    'city', 'stopInput', 'stopSuggestions', 'stopHelp', 'stopField',
+    'selectedStop', 'searchSection', 'search', 'meta', 'departureSection',
+    'boardSubtitle', 'earlier', 'earlierMeta', 'earlierHeading',
+    'earlierResults', 'departureDivider', 'departureResults'
+  ].forEach(requireElement);
 
   async function getJSON(url) {
     const response = await fetch(url);
@@ -131,7 +152,7 @@
       const option = document.createElement('option');
       option.value = item.city;
       option.textContent = `${item.city} (${item.stop_count} stops)`;
-      city.appendChild(option);
+      requireElement('city').appendChild(option);
     }
   }
   async function findStops() {
@@ -182,7 +203,7 @@
       : 'Ready to search departures from this stop.';
     resetBoard();
   }
-  function addDepartureRow(item) {
+  function addDepartureRow(item, targetId='departureResults') {
     const row = document.createElement('div');
     row.className = 'grid grid-cols-[76px_54px_minmax(0,1fr)] items-center gap-3 border-b border-slate-800 px-4 py-4 last:border-b-0 sm:grid-cols-[90px_64px_minmax(0,1fr)_auto]';
     const time = document.createElement('div');
@@ -204,16 +225,16 @@
     date.className = 'hidden text-right text-xs text-slate-500 sm:block';
     date.textContent = item.service_date;
     row.append(time, line, info, date);
-    $('departureResults').appendChild(row);
+    requireElement(targetId).appendChild(row);
   }
   function renderDepartures(data, append=false) {
-    if (!append) $('departureResults').replaceChildren();
+    if (!append) { $('departureResults').replaceChildren(); $('earlierResults').replaceChildren(); $('earlierResults').classList.add('hidden'); $('earlierHeading').classList.add('hidden'); $('departureDivider').classList.add('hidden'); }
     if (!data.departures.length && !append) {
       const empty = document.createElement('p');
       empty.className = 'px-4 py-8 text-center text-sm text-slate-400';
       empty.textContent = 'No upcoming scheduled departures were found for this stop and direction.';
-      $('departureResults').appendChild(empty);
-    } else data.departures.forEach(addDepartureRow);
+      requireElement('departureResults').appendChild(empty);
+    } else data.departures.forEach(item => addDepartureRow(item));
     $('boardSubtitle').textContent = `${data.stop.stop_name}${data.stop.city ? ` · ${data.stop.city}` : ''}${selectedStop?.towards_station ? ` — towards ${selectedStop.towards_station}` : ''}`;
     earlierBeforeEpoch = data.next_before_epoch;
     earlierButton.classList.toggle('hidden', !data.earlier_available);
@@ -228,6 +249,10 @@
     earlierButton.classList.add('hidden');
     meta.textContent = 'Finding upcoming scheduled departures…';
     $('departureSection').classList.remove('hidden');
+    $('earlierResults').replaceChildren();
+    $('earlierResults').classList.add('hidden');
+    $('earlierHeading').classList.add('hidden');
+    $('departureDivider').classList.add('hidden');
     $('departureResults').innerHTML = '<p class="px-4 py-8 text-center text-sm text-slate-400">Loading departures…</p>';
     try {
       const params = new URLSearchParams(departureFilters);
@@ -247,21 +272,12 @@
     try {
       const data = await getJSON('/api/departures?' + params.toString());
       const oldRows = data.departures;
-      const existing = $('departureResults');
-      const oldContainer = document.createElement('div');
-      oldRows.forEach(item => {
-        const wrapper = document.createElement('div');
-        wrapper.className = 'grid grid-cols-[76px_54px_minmax(0,1fr)] items-center gap-3 border-b border-slate-800 px-4 py-4 sm:grid-cols-[90px_64px_minmax(0,1fr)_auto]';
-        const time = document.createElement('div'); time.className = 'text-2xl font-bold tabular-nums tracking-tight text-white'; time.textContent = item.departure_time_display;
-        const line = document.createElement('div'); line.className = 'rounded-lg bg-blue-500/15 px-2 py-2 text-center text-base font-bold text-blue-300'; line.textContent = item.route_number || '—';
-        const info = document.createElement('div'); info.className = 'min-w-0';
-        const dest = document.createElement('p'); dest.className = 'truncate font-semibold text-slate-100'; dest.textContent = item.destination || 'Destination not listed';
-        const detail = document.createElement('p'); detail.className = 'mt-1 text-xs text-slate-400'; detail.textContent = [item.mode, item.agency_name, item.platform_code ? `Platform ${item.platform_code}` : ''].filter(Boolean).join(' · ');
-        info.append(dest, detail);
-        const date = document.createElement('div'); date.className = 'hidden text-right text-xs text-slate-500 sm:block'; date.textContent = item.service_date;
-        wrapper.append(time, line, info, date); oldContainer.appendChild(wrapper);
-      });
-      existing.insertBefore(oldContainer, existing.firstChild);
+      oldRows.forEach(item => addDepartureRow(item, 'earlierResults'));
+      if (oldRows.length) {
+        $('earlierHeading').classList.remove('hidden');
+        $('earlierResults').classList.remove('hidden');
+        $('departureDivider').classList.remove('hidden');
+      }
       earlierBeforeEpoch = data.next_before_epoch;
       earlierButton.classList.toggle('hidden', !data.earlier_available || !oldRows.length);
       $('earlierMeta').textContent = data.earlier_available ? 'More earlier departures are available.' : 'No more earlier departures available today.';
