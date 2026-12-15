@@ -11,6 +11,11 @@ from fastapi import FastAPI, Query, HTTPException
 from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
+try:
+    from .realtime import trip_updates
+except ImportError:
+    from realtime import trip_updates
+
 BASE_DIR = Path(__file__).resolve().parent
 RESOURCES_DIR = BASE_DIR / "resources"
 ASSETS_DIR = BASE_DIR / "assets"
@@ -57,12 +62,33 @@ def db_conn():
     return conn
 
 
-app = FastAPI(title="OVapi Departure Search", version="4.0")
+app = FastAPI(title="OVapi Departure Search", version="4.1")
 app.mount(
     "/assets",
     StaticFiles(directory=ASSETS_DIR),
     name="assets"
 )
+
+
+@app.on_event("startup")
+def start_trip_updates():
+    trip_updates.start()
+
+
+@app.on_event("shutdown")
+def stop_trip_updates():
+    trip_updates.stop()
+
+
+@app.get("/api/realtime/status")
+def realtime_status():
+    return trip_updates.status()
+
+
+WEB_ENABLED = False  # Enabled only by the command-line --web flag.
+AMSTERDAM_TZ = ZoneInfo("Europe/Amsterdam")
+MODE_NAMES = {0: "Tram", 1: "Metro", 2: "Rail", 3: "Bus", 4: "Ferry", 5: "Cable tram", 6: "Gondola", 7: "Funicular"}
+
 
 @app.get("/")
 def home():
@@ -311,7 +337,7 @@ def departure_rows_for_date(conn, service_date: date, stop_id: str, route_id: Op
         extra += " AND final_stop.stop_name=?"
         filters.append(towards_station)
     sql = f"""{trip_end_cte()}
-        SELECT st.departure_time, st.arrival_time, st.stop_sequence,
+        SELECT st.departure_time, st.arrival_time, st.stop_sequence, st.stop_id,
                r.route_id, r.route_short_name AS route_number, r.route_type, r.route_long_name,
                r.agency_name, t.trip_id,
                COALESCE(NULLIF(t.trip_headsign,''), final_stop.stop_name, '') AS destination,
@@ -335,6 +361,40 @@ def departure_rows_for_date(conn, service_date: date, stop_id: str, route_id: Op
         item["departure_iso"] = departure_dt.isoformat()
         item["departure_time_display"] = departure_dt.strftime("%H:%M")
         item["service_date"] = service_date.isoformat()
+        # Overlay the current GTFS-Realtime prediction without changing the
+        # underlying static timetable or its scheduled departure timestamp.
+        realtime = trip_updates.lookup(
+            item["trip_id"], item["service_date"], int(item["stop_sequence"]), item.get("stop_id", "")
+        )
+        item["realtime"] = False
+        item["realtime_status"] = "scheduled_only"
+        item["scheduled_departure_epoch"] = item["departure_epoch"]
+        item["scheduled_departure_time_display"] = item["departure_time_display"]
+        item["expected_departure_epoch"] = None
+        item["expected_departure_time_display"] = None
+        item["delay_seconds"] = None
+        if realtime:
+            item["realtime"] = not realtime.get("no_data", False)
+            if realtime.get("cancelled"):
+                item["realtime_status"] = "cancelled"
+            elif realtime.get("skipped"):
+                item["realtime_status"] = "skipped"
+            elif realtime.get("no_data"):
+                item["realtime_status"] = "no_data"
+            else:
+                expected = realtime.get("expected_epoch")
+                delay = realtime.get("delay_seconds")
+                if expected is None and delay is not None:
+                    expected = item["departure_epoch"] + int(delay)
+                if expected is not None:
+                    expected_dt = datetime.fromtimestamp(int(expected), AMSTERDAM_TZ)
+                    item["expected_departure_epoch"] = int(expected)
+                    item["expected_departure_time_display"] = expected_dt.strftime("%H:%M")
+                    item["delay_seconds"] = int(expected) - item["departure_epoch"]
+                    item["realtime"] = True
+                    item["realtime_status"] = "updated"
+                elif not realtime.get("cancelled") and not realtime.get("skipped"):
+                    item["realtime_status"] = "no_prediction"
         try:
             rt = int(item.get("route_type") or -1)
         except (TypeError, ValueError):
@@ -376,7 +436,8 @@ def departures(
         has_more = len(candidates) > limit
         page.sort(key=lambda x: x["departure_epoch"])
         return {"stop": dict(stop), "departures": page, "earlier_available": has_more,
-                "next_before_epoch": page[0]["departure_epoch"] if page else None}
+                "next_before_epoch": page[0]["departure_epoch"] if page else None,
+                "realtime": trip_updates.status()}
     candidates = [x for x in all_rows if x["departure_epoch"] >= int(now.timestamp())]
     candidates.sort(key=lambda x: x["departure_epoch"])
     page = candidates[:limit]
@@ -385,4 +446,4 @@ def departures(
     return {"stop": dict(stop), "departures": page, "count": len(page),
             "earlier_available": earlier_exists,
             "next_before_epoch": page[0]["departure_epoch"] if page else None,
-            "timezone": "Europe/Amsterdam"}
+            "timezone": "Europe/Amsterdam", "realtime": trip_updates.status()}
