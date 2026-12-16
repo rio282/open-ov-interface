@@ -21,6 +21,12 @@ uv run open-ov-interface --build
 uv run --env-file .env.pi open-ov-interface --build
 ```
 
+## Running the API
+
+```console
+uv run open-ov-interface 
+```
+
 ## Opening the Web View
 
 ```console
