@@ -6,7 +6,7 @@
 #include <ArduinoJson.h>
 #include <time.h>
 
-#include "WifiCredentials.h"
+#include "Credentials.h"
 
 #define CONNECTION_TIMEOUT_MS 20000
 

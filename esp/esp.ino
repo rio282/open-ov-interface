@@ -1,6 +1,6 @@
 #include <Arduino.h>
 
-#include "WifiCredentials.h"
+#include "Credentials.h"
 #include "DepartureClient.h"
 
 DepartureClient departureClient;
