@@ -21,6 +21,7 @@ pub struct Realtime {
 #[derive(Default)]
 struct State {
     snapshot: Arc<Snapshot>,
+    hibernating: bool,
     etag: Option<String>,
     last_modified: Option<String>,
     last_success: Option<i64>,
@@ -77,9 +78,27 @@ impl Realtime {
         });
     }
 
+    /// Frees the cached feed. Forgetting its version makes the next request
+    /// fetch it in full.
+    fn hibernate(&self) {
+        self.write(|state| {
+            *state = State {
+                hibernating: true,
+                refresh_count: state.refresh_count,
+                unchanged_count: state.unchanged_count,
+                failed_count: state.failed_count,
+                ..State::default()
+            };
+        });
+    }
+
+    fn wake(&self) {
+        self.write(|state| state.hibernating = false);
+    }
+
     pub fn status(&self, now: i64) -> Status {
         self.read(|state| Status {
-            enabled: true,
+            enabled: !state.hibernating,
             feed_url: self.config.feed_url.clone(),
             poll_interval_seconds: self.config.poll_interval.as_secs(),
             trip_updates: state.snapshot.trip_updates,

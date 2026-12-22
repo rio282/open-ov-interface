@@ -12,7 +12,8 @@ authentication and rate limiting in front of it.
 | Leaking internals | Clients get general messages; details go to the log |
 | Hostile feed or download | HTTPS, timeouts, 64 MB feed limit, archive checked before use |
 | Cross-site access | No CORS headers, so browsers block other sites from reading responses |
-| Secrets | None needed. `.env` is ignored by git |
+| Secrets | Only an optional NATS login, in `OVAPI_NATS_URL`. It is not logged, and `.env` is ignored by git |
+| Remote control | Anyone who can publish to the NATS server can hibernate the API. Give NATS a login if others can reach it |
 
 ## Known gaps
 

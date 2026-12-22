@@ -10,6 +10,8 @@ use rust_api::{
     builder::{self, Paths},
     config::Config,
     http::{self, AppState},
+    nats,
+    power::Power,
     realtime::Realtime,
     refresh,
     store::Store,
@@ -65,21 +67,38 @@ async fn main() -> anyhow::Result<()> {
     let listener = TcpListener::bind(SocketAddr::new(cli.host, cli.port))
         .await
         .with_context(|| format!("cannot listen on {}:{}", cli.host, cli.port))?;
+    let power = Power::default();
     tokio::spawn({
-        let realtime = realtime.clone();
+        let (realtime, power) = (realtime.clone(), power.clone());
         async move {
-            if let Err(error) = realtime.poll().await {
+            if let Err(error) = realtime.poll(power).await {
                 tracing::error!(%error, "live updates are off: cannot create the HTTP client");
             }
         }
     });
     if let Some(settings) = config.refresh {
-        let store = store.clone();
-        tokio::spawn(refresh::run(store, paths, settings.builder, settings.at));
+        let (store, power) = (store.clone(), power.clone());
+        tokio::spawn(refresh::run(
+            store,
+            paths,
+            settings.builder,
+            settings.at,
+            power,
+        ));
+    }
+    if let Some(server) = config.nats {
+        tokio::spawn(store.clone().release_on_hibernate(power.clone()));
+        let power = power.clone();
+        tokio::spawn(async move {
+            if let Err(error) = nats::listen(server, power).await {
+                tracing::error!(%error, "wake and hibernate are off");
+            }
+        });
     }
     let app = http::router(AppState {
         store,
         realtime,
+        power,
         web_enabled: cli.web,
         clock: Timestamp::now,
     });
@@ -108,7 +127,8 @@ fn warn_if_outdated(archive: &Path) {
 }
 
 fn init_logging(json: bool) {
-    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
+    let filter = EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| EnvFilter::new("info,async_nats=warn"));
     let logs = tracing_subscriber::fmt().with_env_filter(filter);
     if json {
         logs.json().init()

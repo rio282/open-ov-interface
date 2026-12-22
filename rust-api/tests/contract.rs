@@ -14,6 +14,7 @@ use rust_api::{
     builder::{self, Paths},
     config::{BuildMode, BuilderConfig, QueryConfig, RealtimeConfig},
     http::{AppState, router},
+    power::Power,
     realtime::{Realtime, Snapshot},
     store::Store,
 };
@@ -81,6 +82,7 @@ impl App {
         let state = AppState {
             store: Store::open(&paths.database, &queries).unwrap(),
             realtime,
+            power: Power::default(),
             web_enabled: false,
             clock,
         };

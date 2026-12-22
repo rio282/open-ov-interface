@@ -14,13 +14,14 @@ use crate::{
     builder::{self, Origin, Paths},
     config::BuilderConfig,
     domain::time,
+    power::{Mode, Power},
     store::Store,
 };
 
 const FIRST_RETRY: SignedDuration = SignedDuration::from_hours(1);
 
 /// Runs until the server stops, or until the database turns out not to be ours.
-pub async fn run(store: Store, paths: Paths, config: BuilderConfig, at: Time) {
+pub async fn run(store: Store, paths: Paths, config: BuilderConfig, at: Time, power: Power) {
     let mut due = first_check(&paths, Timestamp::now(), at);
     let mut retry = FIRST_RETRY;
     loop {
@@ -37,6 +38,8 @@ pub async fn run(store: Store, paths: Paths, config: BuilderConfig, at: Time) {
             tracing::info!(next = %time::local(due), "next timetable check");
         }
         wait_until(due).await;
+        // A check that comes up while hibernating happens on waking.
+        power.until(Mode::Active).await;
 
         let result = refresh(&store, &paths, &config).await;
         due = next_check(Timestamp::now(), at);

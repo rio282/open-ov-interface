@@ -3,6 +3,7 @@
 use std::{path::PathBuf, str::FromStr, time::Duration};
 
 use anyhow::{Context, bail};
+use async_nats::ServerAddr;
 use jiff::civil::Time;
 
 const DEFAULT_USER_AGENT: &str = "OVapi-Departure-Board/1.0 (personal project)";
@@ -15,6 +16,8 @@ pub struct Config {
     pub queries: QueryConfig,
     pub builder: BuilderConfig,
     pub refresh: Option<RefreshConfig>,
+    /// Where to listen for `wake` and `hibernate`. May contain a password.
+    pub nats: Option<ServerAddr>,
     pub json_logs: bool,
 }
 
@@ -111,6 +114,7 @@ impl Config {
             },
             builder: builder(&get, mode, &user_agent)?,
             refresh,
+            nats: nats(&get)?,
             json_logs: match get("OVAPI_LOG_FORMAT").as_deref() {
                 None | Some("text") => false,
                 Some("json") => true,
@@ -162,6 +166,14 @@ fn refresh_time(get: &impl Fn(&str) -> Option<String>) -> anyhow::Result<Option<
     Time::strptime("%H:%M", value).map(Some).map_err(|_| {
         anyhow::anyhow!("OVAPI_TIMETABLE_REFRESH must be a time such as 04:00, or off")
     })
+}
+
+/// The error leaves out the value, because it may contain a password.
+fn nats(get: &impl Fn(&str) -> Option<String>) -> anyhow::Result<Option<ServerAddr>> {
+    get("OVAPI_NATS_URL")
+        .map(|value| value.trim().parse())
+        .transpose()
+        .map_err(|_| anyhow::anyhow!("OVAPI_NATS_URL is not a valid NATS address"))
 }
 
 fn number<T>(get: &impl Fn(&str) -> Option<String>, name: &str, default: T) -> anyhow::Result<T>
@@ -242,10 +254,21 @@ mod tests {
     }
 
     #[test]
+    fn nats_is_optional_and_its_password_stays_out_of_errors() {
+        assert!(config(&[]).unwrap().nats.is_none());
+        let nats = |value| config(&[("OVAPI_NATS_URL", value)]).map(|config| config.nats);
+        let server = nats("192.168.1.5").unwrap().unwrap();
+        assert_eq!((server.host(), server.port()), ("192.168.1.5", 4222));
+        let error = nats("nats://user:hunter2@:bad").unwrap_err();
+        assert!(!format!("{error:#}").contains("hunter2"));
+    }
+
+    #[test]
     fn invalid_values_are_rejected() {
         for pair in [
             ("OVAPI_TIMETABLE_REFRESH", "25:00"),
             ("OVAPI_TIMETABLE_REFRESH", "4am"),
+            ("OVAPI_NATS_URL", "http://localhost"),
             ("BUILD_MODE", "turbo"),
             ("OVAPI_TRIP_UPDATES_INTERVAL", "soon"),
             ("OVAPI_TRIP_UPDATES_URL", "file:///etc/passwd"),

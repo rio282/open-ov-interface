@@ -2,8 +2,10 @@ use std::time::Duration;
 
 use jiff::{Timestamp, fmt::rfc2822};
 use reqwest::{Client, Response, StatusCode, header};
+use tokio::time::{Instant, sleep_until};
 
 use super::{Realtime, Snapshot};
+use crate::power::{Mode, Power};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const READ_TIMEOUT: Duration = Duration::from_secs(30);
@@ -31,26 +33,45 @@ enum RefreshError {
 }
 
 impl Realtime {
-    /// Polls until the task is dropped or aborted. After a failure the last
-    /// good feed stays in use.
-    pub async fn poll(self) -> Result<(), reqwest::Error> {
-        let client = Client::builder()
-            .user_agent(&self.config.user_agent)
-            .connect_timeout(CONNECT_TIMEOUT)
-            .read_timeout(READ_TIMEOUT)
-            .timeout(TOTAL_TIMEOUT)
-            .build()?;
+    /// Polls while the server is active, until the task is dropped or aborted.
+    /// After a failure the last good feed stays in use.
+    pub async fn poll(self, power: Power) -> Result<(), reqwest::Error> {
         let mut failures = 0;
+        // Kept while hibernating: OVapi blocks clients that ask too often, also
+        // if they do so by waking up often.
+        let mut next = Instant::now();
         loop {
-            let interval = self.config.poll_interval;
-            let wait = match self.refresh(&client).await {
+            power.until(Mode::Active).await;
+            self.wake();
+            let client = Client::builder()
+                .user_agent(&self.config.user_agent)
+                .connect_timeout(CONNECT_TIMEOUT)
+                .read_timeout(READ_TIMEOUT)
+                .timeout(TOTAL_TIMEOUT)
+                .build()?;
+            tokio::select! {
+                biased;
+                () = power.until(Mode::Hibernating) => {}
+                () = self.poll_with(&client, &mut next, &mut failures) => {}
+            }
+            self.hibernate();
+        }
+    }
+
+    async fn poll_with(&self, client: &Client, next: &mut Instant, failures: &mut u32) {
+        let interval = self.config.poll_interval;
+        loop {
+            sleep_until(*next).await;
+            // Also counts if hibernation interrupts the request.
+            *next = Instant::now() + interval;
+            let wait = match self.refresh(client).await {
                 Ok(()) => {
-                    failures = 0;
+                    *failures = 0;
                     interval
                 }
                 Err(error) => {
-                    failures += 1;
-                    let wait = retry_delay(&error, interval, failures);
+                    *failures += 1;
+                    let wait = retry_delay(&error, interval, *failures);
                     self.write(|state| {
                         state.failed_count += 1;
                         state.last_error = Some(error.to_string());
@@ -66,7 +87,7 @@ impl Realtime {
                     wait
                 }
             };
-            tokio::time::sleep(wait).await;
+            *next = Instant::now() + wait;
         }
     }
 

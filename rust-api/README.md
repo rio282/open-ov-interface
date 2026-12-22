@@ -36,6 +36,30 @@ happens at the next start.
 - It needs about 2 GB of free disk space while building, and always uses the low-memory build mode.
 - It never replaces a database that this program did not build, such as the one from the Python version.
 
+## Wake and hibernate over NATS
+
+Set `OVAPI_NATS_URL`, for example `nats://localhost:4222`, and the server listens to two
+[NATS](https://docs.nats.io/concepts/getting-started/) subjects. The message content is ignored.
+
+```console
+nats pub hibernate ""
+nats pub wake ""
+nats request wake ""
+```
+
+| | Active | Hibernating |
+|---|---|---|
+| Live updates | Polled and kept in memory | Stopped and released |
+| Departures, stops and other timetable requests | Answered | `503` with `Server is hibernating` |
+| Nightly timetable refresh | Runs | Waits until waking; one already running finishes |
+| Web page, `/api/realtime/status` | Answered | Answered, with `"enabled": false` |
+
+With `nats request` the server answers `active` or `hibernating`. After waking, timetable requests work at
+once; live updates follow after the next download, which keeps at least the normal interval since the last one.
+
+The server always starts active. NATS does not store these messages, so one sent while the server is
+disconnected is lost. It reconnects by itself, also if NATS starts later.
+
 ## Settings
 
 Settings are listed in [.env.example](.env.example). On a Raspberry Pi set `BUILD_MODE=safe`.

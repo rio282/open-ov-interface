@@ -20,6 +20,7 @@ use jiff::Timestamp;
 use rust_api::{
     builder::{self, Origin, Paths},
     config::{BuildMode, BuilderConfig, QueryConfig, RealtimeConfig},
+    power::Power,
     realtime::Realtime,
     refresh,
     store::Store,
@@ -79,7 +80,7 @@ async fn poller_revalidates_and_survives_failures() {
         user_agent: "test".into(),
         poll_interval: Duration::from_millis(50),
     });
-    let poller = tokio::spawn(realtime.clone().poll());
+    let poller = tokio::spawn(realtime.clone().poll(Power::default()));
 
     let after = wait_until(&realtime, "failed_count", 1).await;
     assert_eq!(after["refresh_count"], 2);
@@ -323,7 +324,13 @@ async fn a_missed_refresh_is_caught_up_at_start() {
     let (url, _) = serve_archive(archive).await;
     let before = fs::metadata(&paths.database).unwrap().modified().unwrap();
     let at = jiff::civil::time(4, 0, 0, 0);
-    let task = tokio::spawn(refresh::run(store, paths.clone(), refresh_config(&url), at));
+    let task = tokio::spawn(refresh::run(
+        store,
+        paths.clone(),
+        refresh_config(&url),
+        at,
+        Power::default(),
+    ));
     for _ in 0..500 {
         let replaced = fs::metadata(&paths.database)
             .and_then(|metadata| metadata.modified())
@@ -357,7 +364,7 @@ async fn a_database_made_by_python_is_never_touched() {
     assert!(refresh::refresh(&store, &paths, &config).await.is_err());
     // Returns instead of waiting for the next night.
     let at = jiff::civil::time(4, 0, 0, 0);
-    let run = refresh::run(store, paths.clone(), config, at);
+    let run = refresh::run(store, paths.clone(), config, at, Power::default());
     tokio::time::timeout(Duration::from_secs(5), run)
         .await
         .unwrap();

@@ -12,11 +12,12 @@ Status on 2026-12-22: all endpoints and the builder are implemented and tested. 
 | 6. Database builder with resume | done |
 | 7. Contract tests, benchmarks, documentation | done |
 | 8. Nightly timetable refresh | done |
-| 9. Trial on the Raspberry Pi with the ESP32 display | **next** |
+| 9. Wake and hibernate over NATS | done; tested with a simulated NATS server |
+| 10. Trial on the Raspberry Pi with the ESP32 display | **next** |
 
 ## Verified
 
-- 41 automated tests, Clippy without warnings, `cargo audit` without findings.
+- 45 automated tests, Clippy without warnings, `cargo audit` without findings.
 - 177 recorded Python responses, compared except for the differences listed in API_REFERENCE.md.
 - 248 requests on the real database gave no unexplained differences (two runs of `compare_live.py`).
 - A full Rust build is row for row identical to the existing Python-built database.
@@ -25,6 +26,7 @@ Status on 2026-12-22: all endpoints and the builder are implemented and tested. 
 ## Not verified
 
 - Raspberry Pi: compiling, speed, and `SIGTERM` shutdown under systemd.
+- A real NATS server.
 - The ESP32 itself. Tests only check the response fields and that the body has a known length.
 - Running for days, including a midnight and a timetable change.
 

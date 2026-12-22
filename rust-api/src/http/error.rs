@@ -15,6 +15,7 @@ pub enum ApiError {
     MethodNotAllowed,
     Invalid(Vec<InvalidParam>),
     Store(StoreError),
+    Hibernating,
 }
 
 /// One entry of FastAPI's validation error list.
@@ -41,6 +42,10 @@ impl IntoResponse for ApiError {
             Self::NotFound(detail) => (StatusCode::NOT_FOUND, json!(detail)),
             Self::MethodNotAllowed => (StatusCode::METHOD_NOT_ALLOWED, json!("Method Not Allowed")),
             Self::Invalid(errors) => (StatusCode::UNPROCESSABLE_ENTITY, json!(errors)),
+            Self::Hibernating => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                json!("Server is hibernating"),
+            ),
             Self::Store(error) => {
                 tracing::error!(%error, "timetable query failed");
                 match error {

@@ -11,7 +11,11 @@ use std::{
 use rusqlite::{Connection, ErrorCode, OpenFlags};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
-use crate::{config::QueryConfig, domain::departures::ServiceWindow};
+use crate::{
+    config::QueryConfig,
+    domain::departures::ServiceWindow,
+    power::{Mode, Power},
+};
 
 pub use queries::{
     City, DepartureDetails, DepartureFilter, Destination, DestinationCount, Direction, Line,
@@ -105,6 +109,15 @@ impl Store {
             query(&store.connect()?)
         })
         .await?
+    }
+
+    /// Frees the cached calendar whenever the server starts hibernating.
+    pub async fn release_on_hibernate(self, power: Power) {
+        loop {
+            power.until(Mode::Hibernating).await;
+            *self.calendar.lock().unwrap_or_else(PoisonError::into_inner) = None;
+            power.until(Mode::Active).await;
+        }
     }
 
     /// Waits until no query runs. New ones wait until the result is dropped.

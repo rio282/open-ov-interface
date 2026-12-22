@@ -20,4 +20,7 @@ Approved by the project owner on 2026-12-22 (D1–D5) or made during implementat
 | D15 | Carry the last known delay on to stops the feed does not list. | Required by GTFS-Realtime. In one feed, 18,955 of 24,871 stops due within the hour on live trips were not listed. |
 | D16 | The server refreshes the timetable itself, every night at 04:00 Dutch time by default. | Requested by the user. Without it, live updates stop matching as the timetable ages. A scheduler outside the program could not swap the file on Windows while the server runs. |
 | D17 | The refresh only replaces databases that carry this program's build marker. | `OVAPI_DATA_DIR` may point to the Python project, which must stay unchanged. |
+| D18 | Listen for `wake` and `hibernate` with core NATS, only if `OVAPI_NATS_URL` is set. | Requested by the user. Core NATS is enough for commands that matter now; JetStream would replay old ones. |
+| D19 | While hibernating, timetable requests get `503`; they do not wake the server. | Only `wake` should wake it. A schedule without live data would look like a normal answer. |
+| D20 | If both messages are waiting, `wake` wins. Waking does not shorten the polling interval. | They arrive on separate subscriptions, so their order can be lost. OVapi blocks frequent requests. |
 | D13 | The OpenAPI document is a static file taken from the Python app. | Small, stable API; a test checks that every documented path is served. |

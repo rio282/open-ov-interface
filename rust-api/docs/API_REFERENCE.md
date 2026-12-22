@@ -37,6 +37,7 @@ Approved fixes:
 
 - A known delay applies to all later stops of the trip, as GTFS-Realtime prescribes. Python showed
   `no_prediction` there. OVapi lists only the stops around a vehicle, so this affects most live departures.
+- While hibernating (only possible with NATS), timetable requests return `503` and the status shows `"enabled": false`.
 - The server refreshes its timetable every night; Python needed a manual `--build`.
 - In the web page, each page of earlier departures is added above the previous one instead of below it.
 

@@ -11,6 +11,8 @@ One binary with two jobs: build the timetable database (`--build`) and serve dep
 | `realtime/` | Polls the live feed, decodes it, answers lookups |
 | `http/` | Routes, input validation, response shapes, error format, embedded pages |
 | `refresh.rs` | Decides when to look for a new timetable, and swaps it in while serving |
+| `power.rs` | Active or hibernating; everything that must react waits on it |
+| `nats.rs` | Sets that mode on `wake` and `hibernate` messages |
 | `builder/` | Downloads the GTFS archive and imports it |
 
 ## A departure request

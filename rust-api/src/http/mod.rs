@@ -16,6 +16,7 @@ use axum::{
     Json, Router,
     extract::{Request, State},
     http::{HeaderName, HeaderValue, header},
+    middleware::{self, Next},
     response::{IntoResponse, Redirect, Response},
     routing::get,
 };
@@ -29,6 +30,7 @@ use tower_http::{
 use self::error::ApiError;
 use crate::{
     domain::time::LocalTime,
+    power::{Mode, Power},
     realtime::{Realtime, Status},
     store::Store,
 };
@@ -39,6 +41,7 @@ const REQUEST_ID: HeaderName = HeaderName::from_static("x-request-id");
 pub struct AppState {
     pub store: Store,
     pub realtime: Realtime,
+    pub power: Power,
     pub web_enabled: bool,
     /// Replaceable so tests can fix the time.
     pub clock: fn() -> Timestamp,
@@ -52,15 +55,7 @@ impl AppState {
 }
 
 pub fn router(state: AppState) -> Router {
-    Router::new()
-        .route("/", get(pages::home))
-        .route("/assets/main.js", get(pages::main_js))
-        .route("/assets/style.css", get(pages::style_css))
-        .route("/assets/index.html", get(pages::index_html))
-        .route("/docs", get(pages::docs))
-        .route("/redoc", get(pages::redoc))
-        .route("/openapi.json", get(pages::openapi))
-        .route("/api/realtime/status", get(realtime_status))
+    let timetable = Router::new()
         .route("/api/cities", get(timetable::cities))
         .route("/api/stops", get(timetable::stops))
         .route("/api/options/lines", get(timetable::lines))
@@ -72,6 +67,20 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/api/departures", get(departures::departures))
         .route("/api/concise/departures", get(departures::concise))
+        .route_layer(middleware::from_fn_with_state(
+            state.clone(),
+            refuse_while_hibernating,
+        ));
+    Router::new()
+        .route("/", get(pages::home))
+        .route("/assets/main.js", get(pages::main_js))
+        .route("/assets/style.css", get(pages::style_css))
+        .route("/assets/index.html", get(pages::index_html))
+        .route("/docs", get(pages::docs))
+        .route("/redoc", get(pages::redoc))
+        .route("/openapi.json", get(pages::openapi))
+        .route("/api/realtime/status", get(realtime_status))
+        .merge(timetable)
         .fallback(not_found)
         .method_not_allowed_fallback(|| async { ApiError::MethodNotAllowed })
         .with_state(state)
@@ -88,13 +97,26 @@ pub fn router(state: AppState) -> Router {
                         path = request.uri().path(),
                     )
                 })
-                .on_response(DefaultOnResponse::new().level(tracing::Level::INFO)),
+                .on_response(DefaultOnResponse::new().level(tracing::Level::INFO))
+                // Causes are logged where they occur; hibernating is not an error.
+                .on_failure(()),
         )
         .layer(SetRequestIdLayer::new(REQUEST_ID, RequestIds::default()))
         .layer(SetResponseHeaderLayer::overriding(
             header::X_CONTENT_TYPE_OPTIONS,
             HeaderValue::from_static("nosniff"),
         ))
+}
+
+async fn refuse_while_hibernating(
+    State(state): State<AppState>,
+    request: Request,
+    next: Next,
+) -> Response {
+    match state.power.mode() {
+        Mode::Active => next.run(request).await,
+        Mode::Hibernating => ApiError::Hibernating.into_response(),
+    }
 }
 
 async fn realtime_status(State(state): State<AppState>) -> Json<Status> {
