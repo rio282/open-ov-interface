@@ -11,6 +11,7 @@ use rust_api::{
     config::Config,
     http::{self, AppState},
     realtime::Realtime,
+    refresh,
     store::Store,
 };
 use tokio::net::TcpListener;
@@ -20,13 +21,13 @@ use tracing_subscriber::EnvFilter;
 #[derive(Debug, Parser)]
 #[command(version)]
 struct Cli {
-    /// Download the timetable if needed and rebuild the database first
+    /// Fetch a newer timetable if there is one and rebuild the database first
     #[arg(long)]
     build: bool,
     /// Serve the web page at /
     #[arg(long)]
     web: bool,
-    /// With --build, download a fresh timetable instead of reusing the last one
+    /// With --build, download a fresh timetable even if the local one is current
     #[arg(long)]
     force_download: bool,
     /// Address to listen on
@@ -56,7 +57,10 @@ async fn main() -> anyhow::Result<()> {
     }
 
     let store = Store::open(&config.database(), &config.queries)?;
-    warn_if_outdated(&Paths::in_dir(&config.data_dir).archive);
+    let paths = Paths::in_dir(&config.data_dir);
+    if config.refresh.is_none() {
+        warn_if_outdated(&paths.archive);
+    }
     let realtime = Realtime::new(config.realtime);
     let listener = TcpListener::bind(SocketAddr::new(cli.host, cli.port))
         .await
@@ -69,6 +73,10 @@ async fn main() -> anyhow::Result<()> {
             }
         }
     });
+    if let Some(settings) = config.refresh {
+        let store = store.clone();
+        tokio::spawn(refresh::run(store, paths, settings.builder, settings.at));
+    }
     let app = http::router(AppState {
         store,
         realtime,

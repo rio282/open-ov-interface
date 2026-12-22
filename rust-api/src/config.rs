@@ -3,6 +3,7 @@
 use std::{path::PathBuf, str::FromStr, time::Duration};
 
 use anyhow::{Context, bail};
+use jiff::civil::Time;
 
 const DEFAULT_USER_AGENT: &str = "OVapi-Departure-Board/1.0 (personal project)";
 
@@ -13,7 +14,16 @@ pub struct Config {
     pub realtime: RealtimeConfig,
     pub queries: QueryConfig,
     pub builder: BuilderConfig,
+    pub refresh: Option<RefreshConfig>,
     pub json_logs: bool,
+}
+
+/// The nightly timetable refresh of a running server.
+#[derive(Debug, Clone)]
+pub struct RefreshConfig {
+    /// Dutch local time
+    pub at: Time,
+    pub builder: BuilderConfig,
 }
 
 #[derive(Debug, Clone)]
@@ -46,6 +56,8 @@ pub struct BuilderConfig {
     pub cache_kib: u32,
     pub progress_interval: Duration,
     pub discard_partial: bool,
+    /// Keep a partial build that cannot be resumed, instead of deleting it.
+    pub keep_unusable: bool,
 }
 
 impl Config {
@@ -64,11 +76,19 @@ impl Config {
             Some("safe") => BuildMode::Safe,
             Some(_) => bail!("BUILD_MODE must be either 'fast' or 'safe'"),
         };
-        let (batch_size, cache_kib) = match mode {
-            BuildMode::Fast => (200_000, 131_072),
-            BuildMode::Safe => (20_000, 16_384),
-        };
-        let progress: f64 = number(&get, "OVAPI_PROGRESS_INTERVAL", 2.0)?;
+        let refresh = refresh_time(&get)?
+            .map(|at| -> anyhow::Result<_> {
+                // Runs next to the server and unattended: go easy on memory, log
+                // little, and do not let unusable files pile up.
+                let builder = BuilderConfig {
+                    progress_interval: Duration::from_secs(60),
+                    discard_partial: false,
+                    keep_unusable: false,
+                    ..builder(&get, BuildMode::Safe, &user_agent)?
+                };
+                Ok(RefreshConfig { at, builder })
+            })
+            .transpose()?;
 
         Ok(Self {
             data_dir: get("OVAPI_DATA_DIR").map_or_else(|| "src/resources".into(), PathBuf::from),
@@ -89,21 +109,8 @@ impl Config {
                     number(&get, "OVAPI_QUERY_TIMEOUT_SECS", 15u64)?.clamp(1, 300),
                 ),
             },
-            builder: BuilderConfig {
-                gtfs_url: url(
-                    &get,
-                    "OVAPI_GTFS_URL",
-                    "https://gtfs.ovapi.nl/nl/gtfs-nl.zip",
-                )?,
-                user_agent,
-                mode,
-                batch_size: number(&get, "OVAPI_BATCH_SIZE", batch_size)?.max(1_000),
-                cache_kib: number(&get, "OVAPI_SQLITE_CACHE_KIB", cache_kib)?
-                    .clamp(4 * 1024, i32::MAX as u32),
-                progress_interval: Duration::try_from_secs_f64(progress.max(0.5))
-                    .context("OVAPI_PROGRESS_INTERVAL is out of range")?,
-                discard_partial: get("OVAPI_DISCARD_BUILD").as_deref() == Some("1"),
-            },
+            builder: builder(&get, mode, &user_agent)?,
+            refresh,
             json_logs: match get("OVAPI_LOG_FORMAT").as_deref() {
                 None | Some("text") => false,
                 Some("json") => true,
@@ -115,6 +122,46 @@ impl Config {
     pub fn database(&self) -> PathBuf {
         self.data_dir.join("gtfs_nl.db")
     }
+}
+
+fn builder(
+    get: &impl Fn(&str) -> Option<String>,
+    mode: BuildMode,
+    user_agent: &str,
+) -> anyhow::Result<BuilderConfig> {
+    let (batch_size, cache_kib) = match mode {
+        BuildMode::Fast => (200_000, 131_072),
+        BuildMode::Safe => (20_000, 16_384),
+    };
+    let progress: f64 = number(get, "OVAPI_PROGRESS_INTERVAL", 2.0)?;
+    Ok(BuilderConfig {
+        gtfs_url: url(
+            get,
+            "OVAPI_GTFS_URL",
+            "https://gtfs.ovapi.nl/nl/gtfs-nl.zip",
+        )?,
+        user_agent: user_agent.to_owned(),
+        mode,
+        batch_size: number(get, "OVAPI_BATCH_SIZE", batch_size)?.max(1_000),
+        cache_kib: number(get, "OVAPI_SQLITE_CACHE_KIB", cache_kib)?
+            .clamp(4 * 1024, i32::MAX as u32),
+        progress_interval: Duration::try_from_secs_f64(progress.max(0.5))
+            .context("OVAPI_PROGRESS_INTERVAL is out of range")?,
+        discard_partial: get("OVAPI_DISCARD_BUILD").as_deref() == Some("1"),
+        keep_unusable: true,
+    })
+}
+
+/// `HH:MM`, or `None` for `off`.
+fn refresh_time(get: &impl Fn(&str) -> Option<String>) -> anyhow::Result<Option<Time>> {
+    let value = get("OVAPI_TIMETABLE_REFRESH").unwrap_or_else(|| "04:00".into());
+    let value = value.trim();
+    if value.eq_ignore_ascii_case("off") {
+        return Ok(None);
+    }
+    Time::strptime("%H:%M", value).map(Some).map_err(|_| {
+        anyhow::anyhow!("OVAPI_TIMETABLE_REFRESH must be a time such as 04:00, or off")
+    })
 }
 
 fn number<T>(get: &impl Fn(&str) -> Option<String>, name: &str, default: T) -> anyhow::Result<T>
@@ -177,8 +224,28 @@ mod tests {
     }
 
     #[test]
+    fn the_nightly_refresh_is_gentle_and_can_be_moved_or_turned_off() {
+        let refresh = config(&[("OVAPI_DISCARD_BUILD", "1")]).unwrap().refresh;
+        let refresh = refresh.unwrap();
+        assert_eq!(refresh.at, jiff::civil::time(4, 0, 0, 0));
+        assert_eq!(refresh.builder.mode, BuildMode::Safe);
+        assert_eq!(refresh.builder.cache_kib, 16_384);
+        assert!(!refresh.builder.keep_unusable && !refresh.builder.discard_partial);
+
+        let at = |value| {
+            config(&[("OVAPI_TIMETABLE_REFRESH", value)])
+                .unwrap()
+                .refresh
+        };
+        assert_eq!(at("23:15").unwrap().at, jiff::civil::time(23, 15, 0, 0));
+        assert!(at(" OFF ").is_none());
+    }
+
+    #[test]
     fn invalid_values_are_rejected() {
         for pair in [
+            ("OVAPI_TIMETABLE_REFRESH", "25:00"),
+            ("OVAPI_TIMETABLE_REFRESH", "4am"),
             ("BUILD_MODE", "turbo"),
             ("OVAPI_TRIP_UPDATES_INTERVAL", "soon"),
             ("OVAPI_TRIP_UPDATES_URL", "file:///etc/passwd"),

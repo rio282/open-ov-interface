@@ -24,5 +24,5 @@ No test uses the internet. The recordings in `tests/fixtures` come from the unmo
 ## Comparing both APIs on real data
 
 Serve one downloaded copy of the live feed locally, so both see the same data and OVapi is not polled twice.
-Then start `tests/contract/serve_python.py` and the Rust API with `OVAPI_TRIP_UPDATES_URL` set to that copy, and run
-`tests/contract/compare_live.py`. Each script explains its arguments. `benches/compare_http.py` measures speed.
+Then start `tests/contract/serve_python.py` and the Rust API with `OVAPI_TRIP_UPDATES_URL` set to that copy, and
+`OVAPI_TIMETABLE_REFRESH=off`, and run `tests/contract/compare_live.py`. Each script explains its arguments. `benches/compare_http.py` measures speed.

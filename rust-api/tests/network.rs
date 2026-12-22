@@ -18,9 +18,11 @@ use axum::{
 };
 use jiff::Timestamp;
 use rust_api::{
-    builder,
-    config::{BuildMode, BuilderConfig, RealtimeConfig},
+    builder::{self, Origin, Paths},
+    config::{BuildMode, BuilderConfig, QueryConfig, RealtimeConfig},
     realtime::Realtime,
+    refresh,
+    store::Store,
 };
 use serde_json::{Value, json};
 
@@ -113,6 +115,7 @@ async fn a_bad_download_never_replaces_the_archive() {
         cache_kib: 4096,
         progress_interval: Duration::from_secs(60),
         discard_partial: false,
+        keep_unusable: true,
     };
     let dir = tempfile::tempdir().unwrap();
     let target = dir.path().join("new").join("gtfs-nl.zip");
@@ -130,10 +133,13 @@ async fn a_bad_download_never_replaces_the_archive() {
         );
         assert_eq!(fs::read(&target).unwrap(), expected, "{path}");
     }
-    assert_eq!(
-        fs::read_dir(target.parent().unwrap()).unwrap().count(),
-        1,
-        "no leftovers"
+    let names: Vec<_> = fs::read_dir(dir.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    assert!(
+        !names.iter().any(|name| name == "gtfs-nl.zip.part"),
+        "no partial download is left behind: {names:?}"
     );
 }
 
@@ -169,6 +175,7 @@ async fn an_existing_archive_is_replaced_only_by_a_newer_one() {
         cache_kib: 4096,
         progress_interval: Duration::from_secs(60),
         discard_partial: false,
+        keep_unusable: true,
     };
     let dir = tempfile::tempdir().unwrap();
     let target = dir.path().join("gtfs-nl.zip");
@@ -194,4 +201,166 @@ async fn an_existing_archive_is_replaced_only_by_a_newer_one() {
             "{downloaded} {path}"
         );
     }
+}
+
+/// A data folder with a nine-day-old archive and the database built from it.
+fn old_timetable() -> (tempfile::TempDir, Paths, Store) {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = Paths::in_dir(dir.path());
+    // Padded, so that it counts as a real archive; the zip data is at the end.
+    let mut archive = vec![0; 1_100_000];
+    archive.extend(fs::read(Path::new(FIXTURES).join("gtfs.zip")).unwrap());
+    fs::write(&paths.archive, archive).unwrap();
+    let file = fs::File::options()
+        .write(true)
+        .open(&paths.archive)
+        .unwrap();
+    let age = Duration::from_secs(9 * 86_400);
+    file.set_modified(std::time::SystemTime::now() - age)
+        .unwrap();
+    builder::build(&paths, &refresh_config("http://unused.test")).unwrap();
+    let queries = QueryConfig {
+        max_concurrent: 4,
+        timeout: Duration::from_secs(20),
+    };
+    let store = Store::open(&paths.database, &queries).unwrap();
+    (dir, paths, store)
+}
+
+fn refresh_config(url: &str) -> BuilderConfig {
+    BuilderConfig {
+        gtfs_url: url.into(),
+        user_agent: "test".into(),
+        mode: BuildMode::Safe,
+        batch_size: 1000,
+        cache_kib: 4096,
+        progress_interval: Duration::from_secs(60),
+        discard_partial: false,
+        keep_unusable: false,
+    }
+}
+
+/// Serves an archive that is newer than any copy older than a day.
+async fn serve_archive(archive: Vec<u8>) -> (String, Arc<AtomicUsize>) {
+    let requests = Arc::new(AtomicUsize::new(0));
+    let counter = requests.clone();
+    let handler = move |headers: HeaderMap| async move {
+        counter.fetch_add(1, Ordering::SeqCst);
+        let since = headers
+            .get(header::IF_MODIFIED_SINCE)
+            .map(|value| jiff::fmt::rfc2822::parse(value.to_str().unwrap()).unwrap());
+        let yesterday = Timestamp::now().as_second() - 86_400;
+        if since.is_some_and(|since| since.timestamp().as_second() > yesterday) {
+            StatusCode::NOT_MODIFIED.into_response()
+        } else {
+            archive.into_response()
+        }
+    };
+    (
+        serve(Router::new().route("/", get(handler))).await,
+        requests,
+    )
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refresh_installs_a_newer_timetable_while_queries_run() {
+    let (_dir, paths, store) = old_timetable();
+    let mut archive = vec![1; 1_100_000];
+    archive.extend(fs::read(Path::new(FIXTURES).join("gtfs.zip")).unwrap());
+    let (url, _) = serve_archive(archive).await;
+    // Left over from a build that cannot be resumed.
+    let partial = paths.database.with_extension("building.db");
+    fs::write(&partial, "damaged").unwrap();
+
+    let clients: Vec<_> = (0..8)
+        .map(|_| {
+            let store = store.clone();
+            tokio::spawn(async move {
+                loop {
+                    store.run(|db| db.cities()).await.unwrap();
+                }
+            })
+        })
+        .collect();
+    let config = refresh_config(&url);
+    assert!(refresh::refresh(&store, &paths, &config).await.unwrap());
+    assert_eq!(builder::origin(&paths).unwrap(), Origin::Current);
+    assert!(!refresh::refresh(&store, &paths, &config).await.unwrap());
+    for client in clients {
+        assert!(!client.is_finished(), "a query failed during the refresh");
+        client.abort();
+    }
+    let mut names: Vec<_> = fs::read_dir(paths.database.parent().unwrap())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    assert_eq!(
+        names,
+        ["gtfs-nl.zip", "gtfs_nl.db", "gtfs_nl.db.build.lock"]
+    );
+}
+
+#[tokio::test]
+async fn a_failed_refresh_keeps_the_current_timetable() {
+    let (_dir, paths, store) = old_timetable();
+    let before = fs::read(&paths.database).unwrap();
+    let empty_zip = [b"PK\x05\x06".as_slice(), &[0; 18]].concat();
+    for archive in [b"not a zip".to_vec(), empty_zip] {
+        let (url, _) = serve_archive(archive).await;
+        let result = refresh::refresh(&store, &paths, &refresh_config(&url)).await;
+        assert!(result.is_err());
+        assert!(fs::read(&paths.database).unwrap() == before);
+        store.run(|db| db.cities()).await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn a_missed_refresh_is_caught_up_at_start() {
+    let (_dir, paths, store) = old_timetable();
+    let mut archive = vec![1; 1_100_000];
+    archive.extend(fs::read(Path::new(FIXTURES).join("gtfs.zip")).unwrap());
+    let (url, _) = serve_archive(archive).await;
+    let before = fs::metadata(&paths.database).unwrap().modified().unwrap();
+    let at = jiff::civil::time(4, 0, 0, 0);
+    let task = tokio::spawn(refresh::run(store, paths.clone(), refresh_config(&url), at));
+    for _ in 0..500 {
+        let replaced = fs::metadata(&paths.database)
+            .and_then(|metadata| metadata.modified())
+            .is_ok_and(|modified| modified != before);
+        if replaced && builder::origin(&paths).unwrap() == Origin::Current {
+            task.abort();
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("the timetable was not refreshed");
+}
+
+#[tokio::test]
+async fn a_database_made_by_python_is_never_touched() {
+    let (_dir, paths, store) = old_timetable();
+    // Python leaves no build information in the finished database.
+    rusqlite::Connection::open(&paths.database)
+        .unwrap()
+        .execute_batch("DROP TABLE build_meta")
+        .unwrap();
+    let files = || {
+        (
+            fs::read(&paths.database).unwrap(),
+            fs::read(&paths.archive).unwrap(),
+        )
+    };
+    let before = files();
+    let (url, requests) = serve_archive(b"unused".to_vec()).await;
+    let config = refresh_config(&url);
+    assert!(refresh::refresh(&store, &paths, &config).await.is_err());
+    // Returns instead of waiting for the next night.
+    let at = jiff::civil::time(4, 0, 0, 0);
+    let run = refresh::run(store, paths.clone(), config, at);
+    tokio::time::timeout(Duration::from_secs(5), run)
+        .await
+        .unwrap();
+    assert!(files() == before);
+    assert_eq!(requests.load(Ordering::SeqCst), 0);
 }

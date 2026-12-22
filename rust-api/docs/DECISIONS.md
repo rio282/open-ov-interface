@@ -18,4 +18,6 @@ Approved by the project owner on 2026-12-22 (D1–D5) or made during implementat
 | D12 | Web assets are embedded in the binary. | Single-file deployment. |
 | D14 | `--build` downloads the timetable when OVapi has a newer one; Python reused any existing file. | Trip numbers change between timetables. With a nine-day-old one, 39% of live trips no longer matched, including nearly all of GVB. |
 | D15 | Carry the last known delay on to stops the feed does not list. | Required by GTFS-Realtime. In one feed, 18,955 of 24,871 stops due within the hour on live trips were not listed. |
+| D16 | The server refreshes the timetable itself, every night at 04:00 Dutch time by default. | Requested by the user. Without it, live updates stop matching as the timetable ages. A scheduler outside the program could not swap the file on Windows while the server runs. |
+| D17 | The refresh only replaces databases that carry this program's build marker. | `OVAPI_DATA_DIR` may point to the Python project, which must stay unchanged. |
 | D13 | The OpenAPI document is a static file taken from the Python app. | Small, stable API; a test checks that every documented path is served. |

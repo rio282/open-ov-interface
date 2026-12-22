@@ -3,7 +3,7 @@
 use std::sync::LazyLock;
 
 use jiff::{
-    SignedDuration, Timestamp,
+    SignedDuration, Timestamp, ZonedDateTime,
     civil::{Date, DateTime},
     tz::{Offset, TimeZone},
 };
@@ -13,6 +13,10 @@ pub const TIMEZONE_NAME: &str = "Europe/Amsterdam";
 static AMSTERDAM: LazyLock<TimeZone> = LazyLock::new(|| {
     TimeZone::get(TIMEZONE_NAME).expect("the time zone database is compiled into the binary")
 });
+
+pub fn local(instant: Timestamp) -> ZonedDateTime {
+    instant.to_zoned_datetime(AMSTERDAM.clone())
+}
 
 /// Parses `HH:MM:SS`. Hours may exceed 23 for trips that run past midnight.
 pub fn gtfs_seconds(value: &str) -> Option<i64> {

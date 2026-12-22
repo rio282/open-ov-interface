@@ -16,16 +16,18 @@ use std::{
 };
 
 use anyhow::{Context, bail, ensure};
-use rusqlite::{Connection, OpenFlags, OptionalExtension};
+use rusqlite::{Connection, ErrorCode, OpenFlags, OptionalExtension};
 
 use self::{archive::Archive, progress::Progress};
 use crate::config::{BuildMode, BuilderConfig};
 
-pub use archive::download;
+pub use archive::{download, update as update_archive};
 
 /// Changing the schema or the import must change this, so that a partial build
 /// from another version is not resumed.
 const SCHEMA_VERSION: &str = "rust-1";
+/// Marks every database made by this program, whatever its version.
+const OWN_PREFIX: &str = "rust-";
 /// SQLite keeps unfinished work in these files next to the database.
 const SIDECARS: [&str; 3] = ["-journal", "-wal", "-shm"];
 
@@ -51,10 +53,55 @@ impl Paths {
     }
 }
 
+/// Where the live database came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Origin {
+    /// Another program, such as the Python version of this API.
+    Foreign,
+    /// This program, but from other source files or by an older version.
+    Outdated,
+    /// This program, from the current source files.
+    Current,
+}
+
+pub fn origin(paths: &Paths) -> anyhow::Result<Origin> {
+    let connection =
+        Connection::open_with_flags(&paths.database, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let signature = if connection.table_exists(None, "build_meta")? {
+        meta(&connection, "source_signature")?
+    } else {
+        None
+    };
+    Ok(match signature {
+        Some(own) if own.starts_with(OWN_PREFIX) => {
+            // The build mode does not affect the contents.
+            let same_version = own.split('|').next() == Some(SCHEMA_VERSION);
+            if same_version && own.ends_with(&source_files(paths)?) {
+                Origin::Current
+            } else {
+                Origin::Outdated
+            }
+        }
+        _ => Origin::Foreign,
+    })
+}
+
 /// Builds the database and replaces the live one when it is complete.
 pub fn build(paths: &Paths, config: &BuilderConfig) -> anyhow::Result<()> {
+    prepare(paths, config)?.publish()
+}
+
+/// A complete, checked database that is not live yet. Holds the build lock.
+pub struct Built {
+    paths: Paths,
+    started: Instant,
+    _lock: File,
+}
+
+/// Does all the slow work of a build without touching the live database.
+pub fn prepare(paths: &Paths, config: &BuilderConfig) -> anyhow::Result<Built> {
     let started = Instant::now();
-    let _lock = lock(&paths.database.with_extension("db.build.lock"))?;
+    let lock = lock(&paths.archive)?;
     let partial = paths.partial();
     if config.discard_partial && partial.exists() {
         tracing::warn!("OVAPI_DISCARD_BUILD=1: discarding the previous partial build");
@@ -67,24 +114,59 @@ pub fn build(paths: &Paths, config: &BuilderConfig) -> anyhow::Result<()> {
     }
 
     let mut connection = open_partial(&partial, &source_signature(paths, config)?, config)?;
-    fill(&mut connection, paths, config, &partial).with_context(|| {
-        format!(
+    let filled = fill(&mut connection, paths, config, &partial);
+    connection.close().map_err(|(_, error)| error)?;
+    if let Err(error) = filled {
+        if is_disk_full(&error) {
+            // Keeping it would leave the disk full until the next attempt.
+            remove_database(&partial)?;
+            return Err(error.context("not enough disk space to build the database"));
+        }
+        return Err(error.context(format!(
             "build failed; the partial build is kept at {}",
             partial.display()
-        )
-    })?;
-    connection.close().map_err(|(_, error)| error)?;
+        )));
+    }
 
     tracing::info!("checking database integrity; this can take a while");
     verify(&partial)?;
-    publish(&partial, &paths.database)?;
-    tracing::info!(
-        database = %paths.database.display(),
-        megabytes = fs::metadata(&paths.database)?.len() / 1_000_000,
-        seconds = started.elapsed().as_secs(),
-        "database ready"
-    );
-    Ok(())
+    // Windows only flushes files that were opened for writing.
+    OpenOptions::new().write(true).open(&partial)?.sync_all()?;
+    Ok(Built {
+        paths: paths.clone(),
+        started,
+        _lock: lock,
+    })
+}
+
+impl Built {
+    /// Replaces the live database, in one quick rename.
+    pub fn publish(self) -> anyhow::Result<()> {
+        let database = &self.paths.database;
+        fs::rename(self.paths.partial(), database).with_context(|| {
+            format!(
+                "cannot replace {}; is another program using it?",
+                database.display()
+            )
+        })?;
+        sync_parent(database);
+        tracing::info!(
+            database = %database.display(),
+            megabytes = fs::metadata(database)?.len() / 1_000_000,
+            seconds = self.started.elapsed().as_secs(),
+            "database ready"
+        );
+        Ok(())
+    }
+}
+
+fn is_disk_full(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause
+            .downcast_ref::<rusqlite::Error>()
+            .and_then(rusqlite::Error::sqlite_error_code)
+            == Some(ErrorCode::DiskFull)
+    })
 }
 
 fn fill(
@@ -164,7 +246,9 @@ fn set_meta(connection: &Connection, key: &str, value: &str) -> rusqlite::Result
 
 /// Prevents two builds from writing the same partial database. The lock ends
 /// when the file is closed, also after a crash.
-fn lock(path: &Path) -> anyhow::Result<File> {
+/// Keeps two processes from downloading or building in the same folder.
+fn lock(archive: &Path) -> anyhow::Result<File> {
+    let path = &archive.with_file_name("gtfs_nl.db.build.lock");
     let file = OpenOptions::new()
         .create(true)
         .truncate(false)
@@ -180,6 +264,11 @@ fn lock(path: &Path) -> anyhow::Result<File> {
 
 /// Identifies the input by size and time; hashing 250 MB is slow on a Pi.
 fn source_signature(paths: &Paths, config: &BuilderConfig) -> anyhow::Result<String> {
+    let files = source_files(paths)?;
+    Ok(format!("{SCHEMA_VERSION}|mode:{:?}|{files}", config.mode))
+}
+
+fn source_files(paths: &Paths) -> anyhow::Result<String> {
     let stamp = |path: &Path| -> anyhow::Result<String> {
         let metadata = fs::metadata(path)?;
         let modified = metadata.modified()?.duration_since(UNIX_EPOCH)?.as_nanos();
@@ -192,10 +281,7 @@ fn source_signature(paths: &Paths, config: &BuilderConfig) -> anyhow::Result<Str
     } else {
         "missing".into()
     };
-    Ok(format!(
-        "{SCHEMA_VERSION}|mode:{:?}|zip:{archive}|overrides:{overrides}",
-        config.mode
-    ))
+    Ok(format!("zip:{archive}|overrides:{overrides}"))
 }
 
 fn open_partial(
@@ -209,7 +295,11 @@ fn open_partial(
                 tracing::info!("resuming the interrupted build");
                 return Ok(connection);
             }
-            Err(reason) => set_aside(path, &reason)?,
+            Err(reason) if config.keep_unusable => set_aside(path, &reason)?,
+            Err(reason) => {
+                tracing::warn!(%reason, "deleting a partial build that cannot be resumed");
+                remove_database(path)?;
+            }
         }
     }
     let connection = configured(path, config)?;
@@ -275,20 +365,6 @@ fn verify(path: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Flushes the finished file to disk, then swaps it in with one rename.
-fn publish(partial: &Path, database: &Path) -> anyhow::Result<()> {
-    // Windows only flushes files that were opened for writing.
-    OpenOptions::new().write(true).open(partial)?.sync_all()?;
-    fs::rename(partial, database).with_context(|| {
-        format!(
-            "cannot replace {}; is another program using it?",
-            database.display()
-        )
-    })?;
-    sync_parent(database);
-    Ok(())
-}
-
 /// Makes a rename survive power loss. Windows cannot flush a directory.
 fn sync_parent(path: &Path) {
     if cfg!(unix)
@@ -313,4 +389,21 @@ fn remove_database(path: &Path) -> std::io::Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_full_disk_is_recognised_through_added_context() {
+        let connection = Connection::open_in_memory().unwrap();
+        connection
+            .execute_batch("PRAGMA max_page_count=2; CREATE TABLE t(x)")
+            .unwrap();
+        let full = connection.execute("INSERT INTO t VALUES (zeroblob(100000))", []);
+        let error = full.context("importing").unwrap_err();
+        assert!(is_disk_full(&error), "{error:#}");
+        assert!(!is_disk_full(&anyhow::anyhow!("another problem")));
+    }
 }

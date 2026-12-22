@@ -40,6 +40,7 @@ fn builder_config(mode: BuildMode) -> BuilderConfig {
         cache_kib: 4096,
         progress_interval: Duration::from_secs(60),
         discard_partial: false,
+        keep_unusable: true,
     }
 }
 

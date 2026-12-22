@@ -13,39 +13,47 @@ use jiff::{Timestamp, fmt::rfc2822};
 use reqwest::{Client, StatusCode, header};
 use zip::ZipArchive;
 
-use super::sync_parent;
+use super::{lock, sync_parent};
 use crate::config::BuilderConfig;
 
 /// A smaller file cannot be the national timetable; download it again.
 const MIN_ARCHIVE_BYTES: u64 = 1_000_000;
 
-/// Fetches the archive if OVapi has a newer one than the local copy, or always
-/// with `force`. Trip IDs change between timetables, and live updates only match
-/// the current one. If OVapi cannot be reached, an existing archive is reused.
+/// Like [`update`], but settles for the existing archive if OVapi cannot be reached.
 pub async fn download(target: &Path, config: &BuilderConfig, force: bool) -> anyhow::Result<()> {
-    if let Some(parent) = target.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let existing = fs::metadata(target)
-        .ok()
-        .filter(|metadata| metadata.len() > MIN_ARCHIVE_BYTES)
-        .and_then(|metadata| metadata.modified().ok());
-    let newer_than = existing.filter(|_| !force);
-    let partial = target.with_extension("zip.part");
-    let result = replace(target, &partial, config, newer_than).await;
-    if result.is_err() && partial.exists() {
-        fs::remove_file(&partial)?;
-    }
-    match result {
-        Err(error) if newer_than.is_some() => {
+    match update(target, config, force).await {
+        Err(error) if !force && modified(target).is_some() => {
             tracing::warn!(
                 error = format!("{error:#}"),
                 "could not check for a newer timetable; using the existing archive, so live updates may not match"
             );
             Ok(())
         }
-        result => result.context("downloading the GTFS archive failed"),
+        result => result,
     }
+}
+
+/// Fetches the archive if OVapi has a newer one than the local copy, or always
+/// with `force`. Trip IDs change between timetables, and live updates only match
+/// the current one.
+pub async fn update(target: &Path, config: &BuilderConfig, force: bool) -> anyhow::Result<()> {
+    if let Some(parent) = target.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let _lock = lock(target)?;
+    let newer_than = modified(target).filter(|_| !force);
+    let partial = target.with_extension("zip.part");
+    let result = replace(target, &partial, config, newer_than).await;
+    if result.is_err() && partial.exists() {
+        fs::remove_file(&partial)?;
+    }
+    result.context("downloading the GTFS archive failed")
+}
+
+/// When the archive was downloaded, if there is a plausible one.
+fn modified(archive: &Path) -> Option<SystemTime> {
+    let metadata = fs::metadata(archive).ok()?;
+    (metadata.len() > MIN_ARCHIVE_BYTES).then(|| metadata.modified().ok())?
 }
 
 async fn replace(

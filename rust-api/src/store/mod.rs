@@ -9,7 +9,7 @@ use std::{
 };
 
 use rusqlite::{Connection, ErrorCode, OpenFlags};
-use tokio::sync::Semaphore;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::{config::QueryConfig, domain::departures::ServiceWindow};
 
@@ -105,6 +105,13 @@ impl Store {
             query(&store.connect()?)
         })
         .await?
+    }
+
+    /// Waits until no query runs. New ones wait until the result is dropped.
+    pub async fn pause(&self) -> Result<OwnedSemaphorePermit, StoreError> {
+        let all = u32::try_from(self.config.max_concurrent).map_err(|_| StoreError::Busy)?;
+        let permits = self.permits.clone().acquire_many_owned(all).await;
+        permits.map_err(|_| StoreError::Busy)
     }
 
     fn connect(&self) -> Result<Db, StoreError> {

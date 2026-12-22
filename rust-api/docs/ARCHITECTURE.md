@@ -10,6 +10,7 @@ One binary with two jobs: build the timetable database (`--build`) and serve dep
 | `store/` | Read-only SQLite queries, request limits, cached service calendar |
 | `realtime/` | Polls the live feed, decodes it, answers lookups |
 | `http/` | Routes, input validation, response shapes, error format, embedded pages |
+| `refresh.rs` | Decides when to look for a new timetable, and swaps it in while serving |
 | `builder/` | Downloads the GTFS archive and imports it |
 
 ## A departure request
@@ -32,6 +33,14 @@ in use; its age is visible in `/api/realtime/status`.
 The import writes to `gtfs_nl.building.db` and records each finished phase, so an interrupted build
 resumes. After an integrity check the file replaces the live database in one rename. A running server
 notices the new file on its next request.
+
+## Nightly refresh
+
+`refresh.rs` runs the same build inside the server, in three steps: `update_archive` asks OVapi for a newer
+archive, `prepare` does the slow work next to the live database, and `publish` renames the result. Before the
+rename it takes all query permits, because Windows cannot replace an open file; requests wait for that moment
+instead of failing. The build has its own thread, so stopping the server does not wait for it, and the next
+start resumes it.
 
 ## Errors
 
