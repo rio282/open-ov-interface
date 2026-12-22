@@ -1,0 +1,191 @@
+//! Settings from environment variables, validated at startup.
+
+use std::{path::PathBuf, str::FromStr, time::Duration};
+
+use anyhow::{Context, bail};
+
+const DEFAULT_USER_AGENT: &str = "OVapi-Departure-Board/1.0 (personal project)";
+
+#[derive(Debug, Clone)]
+pub struct Config {
+    /// Holds the GTFS archive, the database and optional city overrides.
+    pub data_dir: PathBuf,
+    pub realtime: RealtimeConfig,
+    pub queries: QueryConfig,
+    pub builder: BuilderConfig,
+    pub json_logs: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct RealtimeConfig {
+    pub feed_url: String,
+    pub user_agent: String,
+    pub poll_interval: Duration,
+}
+
+#[derive(Debug, Clone)]
+pub struct QueryConfig {
+    pub max_concurrent: usize,
+    pub timeout: Duration,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BuildMode {
+    /// Fastest import; an interrupted build may have to start over.
+    Fast,
+    /// Durable checkpoints and low memory use, for a Raspberry Pi.
+    Safe,
+}
+
+#[derive(Debug, Clone)]
+pub struct BuilderConfig {
+    pub gtfs_url: String,
+    pub user_agent: String,
+    pub mode: BuildMode,
+    pub batch_size: usize,
+    pub cache_kib: u32,
+    pub progress_interval: Duration,
+    pub discard_partial: bool,
+}
+
+impl Config {
+    pub fn from_env() -> anyhow::Result<Self> {
+        Self::from_lookup(|name| std::env::var(name).ok())
+    }
+
+    fn from_lookup(get: impl Fn(&str) -> Option<String>) -> anyhow::Result<Self> {
+        let get = |name: &str| get(name).filter(|value| !value.trim().is_empty());
+        let user_agent = get("OVAPI_USER_AGENT").unwrap_or_else(|| DEFAULT_USER_AGENT.into());
+        let mode = match get("BUILD_MODE")
+            .map(|m| m.trim().to_lowercase())
+            .as_deref()
+        {
+            None | Some("fast") => BuildMode::Fast,
+            Some("safe") => BuildMode::Safe,
+            Some(_) => bail!("BUILD_MODE must be either 'fast' or 'safe'"),
+        };
+        let (batch_size, cache_kib) = match mode {
+            BuildMode::Fast => (200_000, 131_072),
+            BuildMode::Safe => (20_000, 16_384),
+        };
+        let progress: f64 = number(&get, "OVAPI_PROGRESS_INTERVAL", 2.0)?;
+
+        Ok(Self {
+            data_dir: get("OVAPI_DATA_DIR").map_or_else(|| "src/resources".into(), PathBuf::from),
+            realtime: RealtimeConfig {
+                feed_url: url(
+                    &get,
+                    "OVAPI_TRIP_UPDATES_URL",
+                    "https://gtfs.ovapi.nl/nl/tripUpdates.pb",
+                )?,
+                user_agent: user_agent.clone(),
+                poll_interval: Duration::from_secs(
+                    number(&get, "OVAPI_TRIP_UPDATES_INTERVAL", 60u64)?.max(30),
+                ),
+            },
+            queries: QueryConfig {
+                max_concurrent: number(&get, "OVAPI_MAX_CONCURRENT_QUERIES", 4usize)?.clamp(1, 256),
+                timeout: Duration::from_secs(
+                    number(&get, "OVAPI_QUERY_TIMEOUT_SECS", 15u64)?.clamp(1, 300),
+                ),
+            },
+            builder: BuilderConfig {
+                gtfs_url: url(
+                    &get,
+                    "OVAPI_GTFS_URL",
+                    "https://gtfs.ovapi.nl/nl/gtfs-nl.zip",
+                )?,
+                user_agent,
+                mode,
+                batch_size: number(&get, "OVAPI_BATCH_SIZE", batch_size)?.max(1_000),
+                cache_kib: number(&get, "OVAPI_SQLITE_CACHE_KIB", cache_kib)?
+                    .clamp(4 * 1024, i32::MAX as u32),
+                progress_interval: Duration::try_from_secs_f64(progress.max(0.5))
+                    .context("OVAPI_PROGRESS_INTERVAL is out of range")?,
+                discard_partial: get("OVAPI_DISCARD_BUILD").as_deref() == Some("1"),
+            },
+            json_logs: match get("OVAPI_LOG_FORMAT").as_deref() {
+                None | Some("text") => false,
+                Some("json") => true,
+                Some(_) => bail!("OVAPI_LOG_FORMAT must be either 'text' or 'json'"),
+            },
+        })
+    }
+
+    pub fn database(&self) -> PathBuf {
+        self.data_dir.join("gtfs_nl.db")
+    }
+}
+
+fn number<T>(get: &impl Fn(&str) -> Option<String>, name: &str, default: T) -> anyhow::Result<T>
+where
+    T: FromStr,
+{
+    match get(name) {
+        None => Ok(default),
+        Some(value) => match value.trim().parse() {
+            Ok(number) => Ok(number),
+            Err(_) => bail!("{name} is not a valid number: {value:?}"),
+        },
+    }
+}
+
+fn url(get: &impl Fn(&str) -> Option<String>, name: &str, default: &str) -> anyhow::Result<String> {
+    let value = get(name).unwrap_or_else(|| default.into());
+    let parsed =
+        reqwest::Url::parse(&value).with_context(|| format!("{name} is not a valid URL"))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        bail!("{name} must be an http or https URL");
+    }
+    Ok(value)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn config(pairs: &[(&str, &str)]) -> anyhow::Result<Config> {
+        Config::from_lookup(|name| {
+            pairs
+                .iter()
+                .find(|(key, _)| *key == name)
+                .map(|(_, value)| (*value).to_owned())
+        })
+    }
+
+    #[test]
+    fn defaults_match_python() {
+        let config = config(&[]).unwrap();
+        assert_eq!(config.realtime.poll_interval, Duration::from_secs(60));
+        assert_eq!(config.builder.mode, BuildMode::Fast);
+        assert_eq!(config.builder.batch_size, 200_000);
+        assert_eq!(config.builder.cache_kib, 131_072);
+    }
+
+    #[test]
+    fn safe_mode_changes_defaults_and_minimums_apply() {
+        let config = config(&[
+            ("BUILD_MODE", " SAFE "),
+            ("OVAPI_TRIP_UPDATES_INTERVAL", "5"),
+            ("OVAPI_BATCH_SIZE", "1"),
+        ])
+        .unwrap();
+        assert_eq!(config.builder.mode, BuildMode::Safe);
+        assert_eq!(config.builder.cache_kib, 16_384);
+        assert_eq!(config.builder.batch_size, 1_000);
+        assert_eq!(config.realtime.poll_interval, Duration::from_secs(30));
+    }
+
+    #[test]
+    fn invalid_values_are_rejected() {
+        for pair in [
+            ("BUILD_MODE", "turbo"),
+            ("OVAPI_TRIP_UPDATES_INTERVAL", "soon"),
+            ("OVAPI_TRIP_UPDATES_URL", "file:///etc/passwd"),
+            ("OVAPI_PROGRESS_INTERVAL", "inf"),
+            ("OVAPI_LOG_FORMAT", "xml"),
+        ] {
+            assert!(config(&[pair]).is_err(), "{pair:?}");
+        }
+    }
+}

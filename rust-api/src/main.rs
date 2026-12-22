@@ -1,3 +1,116 @@
-fn main() {
-    println!("Hello, world!");
+use std::net::{IpAddr, SocketAddr};
+
+use anyhow::Context;
+use clap::Parser;
+use jiff::Timestamp;
+use rust_api::{
+    builder::{self, Paths},
+    config::Config,
+    http::{self, AppState},
+    realtime::Realtime,
+    store::Store,
+};
+use tokio::net::TcpListener;
+use tracing_subscriber::EnvFilter;
+
+/// Departure API for Dutch public transport, with an optional web page.
+#[derive(Debug, Parser)]
+#[command(version)]
+struct Cli {
+    /// Download the timetable if needed and rebuild the database first
+    #[arg(long)]
+    build: bool,
+    /// Serve the web page at /
+    #[arg(long)]
+    web: bool,
+    /// With --build, download a fresh timetable instead of reusing the last one
+    #[arg(long)]
+    force_download: bool,
+    /// Address to listen on
+    #[arg(long, default_value = "0.0.0.0")]
+    host: IpAddr,
+    /// Port to listen on
+    #[arg(long, default_value_t = 8001)]
+    port: u16,
+}
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    // Before anything reads the environment. Real variables win over the file.
+    match dotenvy::dotenv() {
+        Err(error) if !error.not_found() => return Err(error).context("cannot read .env"),
+        _ => {}
+    }
+    let cli = Cli::parse();
+    let config = Config::from_env()?;
+    init_logging(config.json_logs);
+
+    if cli.build {
+        let paths = Paths::in_dir(&config.data_dir);
+        builder::download(&paths.archive, &config.builder, cli.force_download).await?;
+        let settings = config.builder.clone();
+        tokio::task::spawn_blocking(move || builder::build(&paths, &settings)).await??;
+    }
+
+    let store = Store::open(&config.database(), &config.queries)?;
+    let realtime = Realtime::new(config.realtime);
+    let listener = TcpListener::bind(SocketAddr::new(cli.host, cli.port))
+        .await
+        .with_context(|| format!("cannot listen on {}:{}", cli.host, cli.port))?;
+    tokio::spawn({
+        let realtime = realtime.clone();
+        async move {
+            if let Err(error) = realtime.poll().await {
+                tracing::error!(%error, "live updates are off: cannot create the HTTP client");
+            }
+        }
+    });
+    let app = http::router(AppState {
+        store,
+        realtime,
+        web_enabled: cli.web,
+        clock: Timestamp::now,
+    });
+    tracing::info!(address = %listener.local_addr()?, web = cli.web, "listening");
+    axum::serve(listener, app)
+        .with_graceful_shutdown(shutdown_signal())
+        .await?;
+    tracing::info!("stopped");
+    Ok(())
+}
+
+fn init_logging(json: bool) {
+    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
+    let logs = tracing_subscriber::fmt().with_env_filter(filter);
+    if json {
+        logs.json().init()
+    } else {
+        logs.init()
+    }
+}
+
+/// Resolves on Ctrl+C, or on SIGTERM as sent by systemd and Docker.
+async fn shutdown_signal() {
+    let interrupt = async {
+        if let Err(error) = tokio::signal::ctrl_c().await {
+            tracing::error!(%error, "cannot listen for Ctrl+C");
+            std::future::pending::<()>().await;
+        }
+    };
+    #[cfg(unix)]
+    let terminate = async {
+        use tokio::signal::unix::{SignalKind, signal};
+        match signal(SignalKind::terminate()) {
+            Ok(mut stream) => {
+                stream.recv().await;
+            }
+            Err(_) => std::future::pending().await,
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+    tokio::select! {
+        () = interrupt => {}
+        () = terminate => {}
+    }
 }

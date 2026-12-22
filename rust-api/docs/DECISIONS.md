@@ -1,0 +1,19 @@
+# Decisions
+
+Approved by the project owner on 2026-12-22 (D1–D5) or made during implementation (D6 onwards).
+
+| # | Decision | Reason |
+|---|---|---|
+| D1 | Fix two Python bugs: departures after midnight were missing, and live data leaked onto other service days. | Copying them would mean copying wrong answers. The JSON format is unchanged. |
+| D2 | Keep the four option/route endpoints although nothing in this repository calls them. | Something outside the repository might. |
+| D3 | Leave empty `city` values empty. | Deriving a town from the stop name would sometimes be wrong. Revisit after parity. |
+| D4 | Keep `0.0.0.0` and no authentication, and add limits on request work. | Home-network use is assumed. Do not expose the service to the internet as is. |
+| D5 | Same SQLite schema; databases built by Python work unchanged and are opened read-only. | Allows comparison on identical data. |
+| D6 | `rusqlite`, not SQLx. | SQLx also runs SQLite on a background thread, and its compile-time checks need a database or a prepared cache at build time. Some queries here are assembled dynamically. |
+| D7 | One connection per request instead of the pool proposed in the discovery report. | Opening is cheap (a whole request for a typical stop takes about 3 ms), a rebuilt database is picked up without a restart, and no idle handle blocks the builder's file replacement on Windows. |
+| D8 | Hand-written `prost` structs for the few GTFS-Realtime fields used. | Avoids needing `protoc`. Tested against a feed encoded by Google's Python bindings. |
+| D9 | Undated live updates apply only to departures within 12 hours of now. | Without a date, Python applied them to every service day, which is the same leak as in D1. |
+| D10 | On HTTP 429/503 honour `Retry-After`; otherwise back off exponentially up to 15 minutes. | OVapi returned 429 during discovery after a few closely spaced requests. |
+| D11 | `last_error` in the status endpoint is a short category, not raw exception text. Details go to the log. | Avoids leaking internals. |
+| D12 | Web assets are embedded in the binary. | Single-file deployment. |
+| D13 | The OpenAPI document is a static file taken from the Python app. | Small, stable API; a test checks that every documented path is served. |
