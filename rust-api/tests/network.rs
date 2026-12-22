@@ -323,12 +323,12 @@ async fn a_missed_refresh_is_caught_up_at_start() {
     archive.extend(fs::read(Path::new(FIXTURES).join("gtfs.zip")).unwrap());
     let (url, _) = serve_archive(archive).await;
     let before = fs::metadata(&paths.database).unwrap().modified().unwrap();
-    let at = jiff::civil::time(4, 0, 0, 0);
+    let schedule = "04:00".parse().unwrap();
     let task = tokio::spawn(refresh::run(
         store,
         paths.clone(),
         refresh_config(&url),
-        at,
+        schedule,
         Power::default(),
     ));
     for _ in 0..500 {
@@ -363,8 +363,8 @@ async fn a_database_made_by_python_is_never_touched() {
     let config = refresh_config(&url);
     assert!(refresh::refresh(&store, &paths, &config).await.is_err());
     // Returns instead of waiting for the next night.
-    let at = jiff::civil::time(4, 0, 0, 0);
-    let run = refresh::run(store, paths.clone(), config, at, Power::default());
+    let schedule = "04:00".parse().unwrap();
+    let run = refresh::run(store, paths.clone(), config, schedule, Power::default());
     tokio::time::timeout(Duration::from_secs(5), run)
         .await
         .unwrap();

@@ -1,0 +1,43 @@
+# systemd service for a computer shared with other programs, such as a
+# Raspberry Pi. See docs/RASPBERRY_PI.md for how to install it.
+
+[Unit]
+Description=Departure times for Dutch public transport
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+User=open-ov
+WorkingDirectory=/opt/open-ov-interface
+ExecStart=/opt/open-ov-interface/rust-api --web
+Restart=on-failure
+RestartSec=30
+
+# These win over .env in the working directory; put other settings there.
+Environment=OVAPI_DATA_DIR=/opt/open-ov-interface/data
+Environment=BUILD_MODE=safe
+# Fewer separate heaps, so freed memory is reused sooner.
+Environment=MALLOC_ARENA_MAX=2
+
+# Other programs go first when the computer is busy.
+Nice=10
+CPUWeight=20
+IOSchedulingClass=best-effort
+IOSchedulingPriority=7
+# Never more than one core, also during the nightly refresh.
+CPUQuota=100%
+# Includes cached files, which are given back above the first limit. Above the
+# second, the service is restarted.
+MemoryHigh=200M
+MemoryMax=400M
+
+# Only the data folder is writable.
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ReadWritePaths=/opt/open-ov-interface/data
+
+[Install]
+WantedBy=multi-user.target

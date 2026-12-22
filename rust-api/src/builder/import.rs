@@ -257,7 +257,8 @@ pub fn table(
     let width = table.csv_columns.len();
     let (mut imported, mut skipped) = (0usize, 0usize);
 
-    // Committing in batches keeps the journal small in safe mode.
+    // Committing in batches keeps transactions bounded. It does not help resuming:
+    // an interrupted file starts over.
     connection.execute_batch("BEGIN")?;
     let found = archive.rows(table.file, table.csv_columns, |row, position, size| {
         let cells: Option<Vec<_>> = table

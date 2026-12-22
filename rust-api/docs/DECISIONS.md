@@ -23,4 +23,7 @@ Approved by the project owner on 2026-12-22 (D1–D5) or made during implementat
 | D18 | Listen for `wake` and `hibernate` with core NATS, only if `OVAPI_NATS_URL` is set. | Requested by the user. Core NATS is enough for commands that matter now; JetStream would replay old ones. |
 | D19 | While hibernating, timetable requests get `503`; they do not wake the server. | Only `wake` should wake it. A schedule without live data would look like a normal answer. |
 | D20 | If both messages are waiting, `wake` wins. Waking does not shorten the polling interval. | They arrive on separate subscriptions, so their order can be lost. OVapi blocks frequent requests. |
+| D21 | On a shared computer, systemd sets priority and limits, not the program. | Works for the whole service without platform-specific code, and can be changed without rebuilding. |
+| D22 | A finished build is checked with `quick_check` instead of `integrity_check`. | It skips comparing 18 million index entries with their table, right after creating those indexes: 1.7 GB less to read. Damaged pages are still found. |
+| D23 | Safe mode commits every 500,000 rows instead of Python's 20,000. | Every commit flushes the disk, and an interrupted file starts over anyway. |
 | D13 | The OpenAPI document is a static file taken from the Python app. | Small, stable API; a test checks that every documented path is served. |

@@ -34,3 +34,17 @@ storing that during the build would fix it, but changes the database schema.
 | `BUILD_MODE=safe` | 80 s, with other work running | 50 MB |
 
 The Python build was not timed. On this machine safe mode is the better choice; the default is still `fast`, as in Python.
+
+## Refresh cost, 23 December 2026
+
+A build in safe mode on the same PC, before and after tuning it for a Raspberry Pi. One run each.
+
+| | Before | After |
+|---|---|---|
+| Duration | 99 s | 58 s |
+| Processor time | 89 s | 54 s |
+| Written | 2.38 GB | 2.30 GB |
+| Read | 8.5 GB | 6.8 GB |
+| Peak memory | 58 MB | 49 MB |
+
+More SQLite cache saves little: 64 MB instead of 16 MB wrote 18% less but peaked at 150 MB.

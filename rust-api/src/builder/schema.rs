@@ -22,13 +22,13 @@ CREATE TABLE IF NOT EXISTS stop_city_overrides (stop_id TEXT PRIMARY KEY, city T
 CREATE TABLE IF NOT EXISTS build_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 ";
 
-/// The last stop of every trip, so queries need not search for it.
+/// The last stop of every trip, so queries need not search for it. SQLite takes
+/// the other columns from the row with the maximum, so one pass is enough.
 pub const TRIP_ENDS: &str = "
 DROP TABLE IF EXISTS trip_ends;
 CREATE TABLE trip_ends AS
-SELECT st.trip_id, st.stop_id FROM stop_times st
-JOIN (SELECT trip_id, MAX(stop_sequence) AS max_sequence FROM stop_times GROUP BY trip_id) last
-  ON last.trip_id = st.trip_id AND last.max_sequence = st.stop_sequence;
+SELECT trip_id, stop_id FROM
+  (SELECT trip_id, stop_id, MAX(stop_sequence) FROM stop_times GROUP BY trip_id);
 ";
 
 /// Created after the import, which is much faster than maintaining them.

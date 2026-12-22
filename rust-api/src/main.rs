@@ -82,7 +82,7 @@ async fn main() -> anyhow::Result<()> {
             store,
             paths,
             settings.builder,
-            settings.at,
+            settings.schedule,
             power,
         ));
     }

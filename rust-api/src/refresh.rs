@@ -4,10 +4,13 @@
 //! database and swaps the two. Until then, and after any failure, the server
 //! keeps using the database it has.
 
-use std::{cmp, fs, thread, time::Duration};
+use std::{cmp, fs, str::FromStr, thread, time::Duration};
 
 use anyhow::Context;
-use jiff::{SignedDuration, Timestamp, ToSpan, ZonedDateTime, civil::Time};
+use jiff::{
+    SignedDuration, Timestamp, ToSpan,
+    civil::{Time, Weekday},
+};
 use tokio::sync::oneshot;
 
 use crate::{
@@ -18,11 +21,67 @@ use crate::{
     store::Store,
 };
 
+/// When to look for a new timetable, in Dutch time: `04:00`, or `mon,thu 04:00`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Schedule {
+    at: Time,
+    /// Empty means every day.
+    days: Vec<Weekday>,
+}
+
+impl FromStr for Schedule {
+    type Err = anyhow::Error;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        let (days, at) = match text.trim().rsplit_once(char::is_whitespace) {
+            Some((days, at)) => (days.split(',').map(weekday).collect::<Option<_>>(), at),
+            None => (Some(Vec::new()), text.trim()),
+        };
+        Ok(Self {
+            at: Time::strptime("%H:%M", at)?,
+            days: days.context("days must look like mon,thu")?,
+        })
+    }
+}
+
+fn weekday(name: &str) -> Option<Weekday> {
+    Some(match name.trim().to_lowercase().as_str() {
+        "mon" => Weekday::Monday,
+        "tue" => Weekday::Tuesday,
+        "wed" => Weekday::Wednesday,
+        "thu" => Weekday::Thursday,
+        "fri" => Weekday::Friday,
+        "sat" => Weekday::Saturday,
+        "sun" => Weekday::Sunday,
+        _ => return None,
+    })
+}
+
+impl Schedule {
+    /// The first scheduled time after `now`.
+    fn next(&self, now: Timestamp) -> Timestamp {
+        let local = time::local(now);
+        (0..=7)
+            .filter_map(|days| local.checked_add(days.days()).ok())
+            .filter(|day| self.days.is_empty() || self.days.contains(&day.weekday()))
+            .filter_map(|day| day.with().time(self.at).build().ok())
+            .map(|time| time.timestamp())
+            .find(|time| *time > now)
+            .unwrap_or(now + SignedDuration::from_hours(24))
+    }
+}
+
 const FIRST_RETRY: SignedDuration = SignedDuration::from_hours(1);
 
 /// Runs until the server stops, or until the database turns out not to be ours.
-pub async fn run(store: Store, paths: Paths, config: BuilderConfig, at: Time, power: Power) {
-    let mut due = first_check(&paths, Timestamp::now(), at);
+pub async fn run(
+    store: Store,
+    paths: Paths,
+    config: BuilderConfig,
+    schedule: Schedule,
+    power: Power,
+) {
+    let mut due = first_check(&paths, Timestamp::now(), &schedule);
     let mut retry = FIRST_RETRY;
     loop {
         // The live database may belong to the Python version, whose files must
@@ -42,7 +101,7 @@ pub async fn run(store: Store, paths: Paths, config: BuilderConfig, at: Time, po
         power.until(Mode::Active).await;
 
         let result = refresh(&store, &paths, &config).await;
-        due = next_check(Timestamp::now(), at);
+        due = schedule.next(Timestamp::now());
         match result {
             Ok(true) => tracing::info!("now using the new timetable"),
             Ok(false) => tracing::info!("the timetable is up to date"),
@@ -99,29 +158,16 @@ where
 
 /// Catches up right away if the last download predates the latest scheduled
 /// check, for example because the computer was off, or if a build is unfinished.
-fn first_check(paths: &Paths, now: Timestamp, at: Time) -> Timestamp {
+fn first_check(paths: &Paths, now: Timestamp, schedule: &Schedule) -> Timestamp {
     let downloaded = fs::metadata(&paths.archive)
         .and_then(|metadata| metadata.modified())
         .ok()
         .and_then(|modified| Timestamp::try_from(modified).ok());
     let current = matches!(builder::origin(paths), Ok(Origin::Current));
     match downloaded {
-        Some(downloaded) if current && next_check(downloaded, at) > now => next_check(now, at),
+        Some(downloaded) if current && schedule.next(downloaded) > now => schedule.next(now),
         _ => now,
     }
-}
-
-/// The first time after `now` that a Dutch clock shows `at`.
-fn next_check(now: Timestamp, at: Time) -> Timestamp {
-    let local = time::local(now);
-    let on = |day: &ZonedDateTime| day.with().time(at).build().map(|time| time.timestamp());
-    let candidates = [Ok(local.clone()), local.checked_add(1.day())];
-    candidates
-        .into_iter()
-        .flatten()
-        .filter_map(|day| on(&day).ok())
-        .find(|time| *time > now)
-        .unwrap_or(now + SignedDuration::from_hours(24))
 }
 
 /// Looks at the clock every minute, because a sleeping computer stops timers.
@@ -139,7 +185,7 @@ mod tests {
 
     #[test]
     fn checks_happen_at_the_same_dutch_time_every_day() {
-        let at = jiff::civil::time(4, 0, 0, 0);
+        let schedule: Schedule = "04:00".parse().unwrap();
         for (now, expected) in [
             // Winter: 04:00 is 03:00 UTC.
             ("2026-12-22T02:59:59Z", "2026-12-22T03:00:00Z"),
@@ -149,12 +195,32 @@ mod tests {
             ("2027-03-27T12:00:00Z", "2027-03-28T02:00:00Z"),
             ("2027-10-30T12:00:00Z", "2027-10-31T03:00:00Z"),
         ] {
-            let next = next_check(now.parse().unwrap(), at);
+            let next = schedule.next(now.parse().unwrap());
             assert_eq!(next, expected.parse().unwrap(), "after {now}");
         }
         // 02:30 does not exist on 28 March 2027; the check still happens once.
-        let at = jiff::civil::time(2, 30, 0, 0);
-        let next = next_check("2027-03-27T12:00:00Z".parse().unwrap(), at);
+        let schedule: Schedule = "02:30".parse().unwrap();
+        let next = schedule.next("2027-03-27T12:00:00Z".parse().unwrap());
         assert_eq!(next, "2027-03-28T01:30:00Z".parse().unwrap());
+    }
+
+    #[test]
+    fn checks_can_be_limited_to_some_days() {
+        let schedule: Schedule = " Mon, thu  04:00 ".parse().unwrap();
+        for (now, expected) in [
+            // 22 December 2026 is a Tuesday.
+            ("2026-12-22T12:00:00Z", "2026-12-24T03:00:00Z"),
+            ("2026-12-24T02:59:00Z", "2026-12-24T03:00:00Z"),
+            ("2026-12-24T03:00:00Z", "2026-12-28T03:00:00Z"),
+        ] {
+            let next = schedule.next(now.parse().unwrap());
+            assert_eq!(next, expected.parse().unwrap(), "after {now}");
+        }
+        let weekly: Schedule = "tue 13:00".parse().unwrap();
+        let next = weekly.next("2026-12-22T12:00:00Z".parse().unwrap());
+        assert_eq!(next, "2026-12-29T12:00:00Z".parse().unwrap());
+        for wrong in ["", "mon", "someday 04:00", "mon, 04:00", "mon thu 04:00"] {
+            assert!(wrong.parse::<Schedule>().is_err(), "{wrong:?}");
+        }
     }
 }

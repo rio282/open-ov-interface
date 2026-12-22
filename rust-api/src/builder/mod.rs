@@ -352,7 +352,9 @@ fn configured(path: &Path, config: &BuilderConfig) -> rusqlite::Result<Connectio
 
 fn verify(path: &Path) -> anyhow::Result<()> {
     let connection = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-    let check: String = connection.query_row("PRAGMA integrity_check(1)", [], |row| row.get(0))?;
+    // Unlike `integrity_check`, this does not look up every index entry in its
+    // table: 18 million random reads, to verify indexes that were just created.
+    let check: String = connection.query_row("PRAGMA quick_check(1)", [], |row| row.get(0))?;
     ensure!(check == "ok", "database integrity check failed: {check}");
     for table in ["routes", "trips", "stops", "stop_times", "trip_ends"] {
         let filled: bool = connection.query_row(

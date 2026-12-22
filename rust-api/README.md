@@ -32,7 +32,7 @@ new database in the background and swaps it in; requests keep working. If anythi
 current timetable and tries again after an hour, then less often. A check missed while the server was off
 happens at the next start.
 
-- `OVAPI_TIMETABLE_REFRESH` sets another time, such as `03:30`, or `off`.
+- `OVAPI_TIMETABLE_REFRESH` sets another time, such as `03:30`, certain days, such as `"mon,thu 04:00"`, or `off`.
 - It needs about 2 GB of free disk space while building, and always uses the low-memory build mode.
 - It never replaces a database that this program did not build, such as the one from the Python version.
 
@@ -62,7 +62,8 @@ disconnected is lost. It reconnects by itself, also if NATS starts later.
 
 ## Settings
 
-Settings are listed in [.env.example](.env.example). On a Raspberry Pi set `BUILD_MODE=safe`.
+Settings are listed in [.env.example](.env.example). For a Raspberry Pi, see
+[docs/RASPBERRY_PI.md](docs/RASPBERRY_PI.md).
 
 To use the database made by the Python version, set `OVAPI_DATA_DIR=../api/src/open_ov_interface/resources`.
 It is opened read-only; do not combine this with `--build`.
