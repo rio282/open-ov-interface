@@ -1,4 +1,7 @@
-use std::net::{IpAddr, SocketAddr};
+use std::{
+    net::{IpAddr, SocketAddr},
+    path::Path,
+};
 
 use anyhow::Context;
 use clap::Parser;
@@ -53,6 +56,7 @@ async fn main() -> anyhow::Result<()> {
     }
 
     let store = Store::open(&config.database(), &config.queries)?;
+    warn_if_outdated(&Paths::in_dir(&config.data_dir).archive);
     let realtime = Realtime::new(config.realtime);
     let listener = TcpListener::bind(SocketAddr::new(cli.host, cli.port))
         .await
@@ -77,6 +81,22 @@ async fn main() -> anyhow::Result<()> {
         .await?;
     tracing::info!("stopped");
     Ok(())
+}
+
+/// Live updates refer to trips of the current timetable, so an old one slowly
+/// loses them without any visible error.
+fn warn_if_outdated(archive: &Path) {
+    let age = std::fs::metadata(archive)
+        .and_then(|metadata| metadata.modified())
+        .ok()
+        .and_then(|modified| modified.elapsed().ok());
+    let days = age.map_or(0, |age| age.as_secs() / 86_400);
+    if days >= 3 {
+        tracing::warn!(
+            days,
+            "the timetable is old, so many live updates will not match; run with --build"
+        );
+    }
 }
 
 fn init_logging(json: bool) {

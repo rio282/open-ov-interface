@@ -4,12 +4,13 @@ use std::{
     fs::{self, File},
     io::{BufReader, Write},
     path::Path,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 
 use anyhow::{Context, ensure};
 use csv::StringRecord;
-use reqwest::{Client, header};
+use jiff::{Timestamp, fmt::rfc2822};
+use reqwest::{Client, StatusCode, header};
 use zip::ZipArchive;
 
 use super::sync_parent;
@@ -18,43 +19,75 @@ use crate::config::BuilderConfig;
 /// A smaller file cannot be the national timetable; download it again.
 const MIN_ARCHIVE_BYTES: u64 = 1_000_000;
 
-/// Downloads the archive unless a usable one is present or `force` is set.
+/// Fetches the archive if OVapi has a newer one than the local copy, or always
+/// with `force`. Trip IDs change between timetables, and live updates only match
+/// the current one. If OVapi cannot be reached, an existing archive is reused.
 pub async fn download(target: &Path, config: &BuilderConfig, force: bool) -> anyhow::Result<()> {
-    let existing = fs::metadata(target).map_or(0, |metadata| metadata.len());
-    if existing > MIN_ARCHIVE_BYTES && !force {
-        tracing::info!(archive = %target.display(), megabytes = existing / 1_000_000, "using existing GTFS archive");
-        return Ok(());
-    }
     if let Some(parent) = target.parent() {
         fs::create_dir_all(parent)?;
     }
+    let existing = fs::metadata(target)
+        .ok()
+        .filter(|metadata| metadata.len() > MIN_ARCHIVE_BYTES)
+        .and_then(|metadata| metadata.modified().ok());
+    let newer_than = existing.filter(|_| !force);
     let partial = target.with_extension("zip.part");
-    let result = fetch(&partial, config).await.and_then(|()| {
-        ZipArchive::new(File::open(&partial)?)
-            .context("the download is not a valid zip archive")?;
-        fs::rename(&partial, target)?;
-        sync_parent(target);
-        Ok(())
-    });
+    let result = replace(target, &partial, config, newer_than).await;
     if result.is_err() && partial.exists() {
         fs::remove_file(&partial)?;
     }
-    result.context("downloading the GTFS archive failed")
+    match result {
+        Err(error) if newer_than.is_some() => {
+            tracing::warn!(
+                error = format!("{error:#}"),
+                "could not check for a newer timetable; using the existing archive, so live updates may not match"
+            );
+            Ok(())
+        }
+        result => result.context("downloading the GTFS archive failed"),
+    }
 }
 
-async fn fetch(partial: &Path, config: &BuilderConfig) -> anyhow::Result<()> {
-    tracing::info!(url = config.gtfs_url, "downloading GTFS archive");
+async fn replace(
+    target: &Path,
+    partial: &Path,
+    config: &BuilderConfig,
+    newer_than: Option<SystemTime>,
+) -> anyhow::Result<()> {
+    if !fetch(partial, config, newer_than).await? {
+        tracing::info!(archive = %target.display(), "the GTFS archive is up to date");
+        return Ok(());
+    }
+    ZipArchive::new(File::open(partial)?).context("the download is not a valid zip archive")?;
+    fs::rename(partial, target)?;
+    sync_parent(target);
+    Ok(())
+}
+
+/// Returns `false` if there is nothing newer than `newer_than`.
+async fn fetch(
+    partial: &Path,
+    config: &BuilderConfig,
+    newer_than: Option<SystemTime>,
+) -> anyhow::Result<bool> {
+    tracing::info!(url = config.gtfs_url, "requesting GTFS archive");
     let client = Client::builder()
         .user_agent(&config.user_agent)
         .connect_timeout(Duration::from_secs(30))
         .read_timeout(Duration::from_secs(120))
         .build()?;
-    let mut response = client
+    let mut request = client
         .get(&config.gtfs_url)
-        .header(header::ACCEPT_ENCODING, "identity")
-        .send()
-        .await?
-        .error_for_status()?;
+        .header(header::ACCEPT_ENCODING, "identity");
+    if let Some(time) = newer_than {
+        let time = Timestamp::try_from(time)?;
+        let date = rfc2822::DateTimePrinter::new().timestamp_to_rfc9110_string(&time)?;
+        request = request.header(header::IF_MODIFIED_SINCE, date);
+    }
+    let mut response = request.send().await?.error_for_status()?;
+    if response.status() == StatusCode::NOT_MODIFIED {
+        return Ok(false);
+    }
     let total = response.content_length();
     let mut file = File::create(partial)?;
     let mut received = 0;
@@ -76,7 +109,7 @@ async fn fetch(partial: &Path, config: &BuilderConfig) -> anyhow::Result<()> {
         "the download was cut short"
     );
     file.sync_all()?;
-    Ok(())
+    Ok(true)
 }
 
 pub struct Archive(ZipArchive<BufReader<File>>);

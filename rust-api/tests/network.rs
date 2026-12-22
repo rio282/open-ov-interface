@@ -136,3 +136,62 @@ async fn a_bad_download_never_replaces_the_archive() {
         "no leftovers"
     );
 }
+
+#[tokio::test]
+async fn an_existing_archive_is_replaced_only_by_a_newer_one() {
+    // Large enough to count as a real archive; the zip data is at the end.
+    let archive = |marker: u8| {
+        let mut bytes = vec![marker; 1_100_000];
+        bytes.extend(fs::read(Path::new(FIXTURES).join("gtfs.zip")).unwrap());
+        bytes
+    };
+    let (old, new) = (archive(1), archive(2));
+    let published: Timestamp = "2026-12-22T18:00:00Z".parse().unwrap();
+    let body = new.clone();
+    let handler = move |headers: HeaderMap| async move {
+        let since = headers.get(header::IF_MODIFIED_SINCE).map(|value| {
+            let text = value.to_str().unwrap();
+            assert!(text.ends_with(" GMT"), "HTTP dates must be in GMT: {text}");
+            jiff::fmt::rfc2822::parse(text).unwrap().timestamp()
+        });
+        if since.is_some_and(|since| since >= published) {
+            StatusCode::NOT_MODIFIED.into_response()
+        } else {
+            body.into_response()
+        }
+    };
+    let url = serve(Router::new().route("/zip", get(handler))).await;
+    let config = |path: &str| BuilderConfig {
+        gtfs_url: format!("{url}/{path}"),
+        user_agent: "test".into(),
+        mode: BuildMode::Fast,
+        batch_size: 1000,
+        cache_kib: 4096,
+        progress_interval: Duration::from_secs(60),
+        discard_partial: false,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().join("gtfs-nl.zip");
+    for (downloaded, path, expected) in [
+        ("2026-12-22T19:00:00Z", "zip", &old),
+        ("2026-12-13T23:00:00Z", "offline", &old),
+        ("2026-12-13T23:00:00Z", "zip", &new),
+    ] {
+        fs::write(&target, &old).unwrap();
+        let time: Timestamp = downloaded.parse().unwrap();
+        let time = std::time::UNIX_EPOCH + Duration::from_secs(time.as_second().unsigned_abs());
+        fs::File::options()
+            .write(true)
+            .open(&target)
+            .unwrap()
+            .set_modified(time)
+            .unwrap();
+        builder::download(&target, &config(path), false)
+            .await
+            .unwrap();
+        assert!(
+            fs::read(&target).unwrap() == *expected,
+            "{downloaded} {path}"
+        );
+    }
+}

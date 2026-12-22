@@ -88,6 +88,8 @@ struct StopUpdate {
     stop_sequence: Option<i64>,
     stop_id: Option<String>,
     prediction: Prediction,
+    /// The delay that applies to later stops the feed does not list.
+    onward_delay: Option<i64>,
 }
 
 #[derive(Debug)]
@@ -151,7 +153,8 @@ impl Snapshot {
     }
 
     /// Prefers dated over undated updates, then the stop's position in the trip
-    /// over its ID, then the trip as a whole. Later entries override earlier ones.
+    /// over its ID, then the delay at the last listed stop before it, then the
+    /// trip as a whole. Later entries override earlier ones.
     pub fn lookup(&self, key: DepartureKey<'_>, now: i64) -> Option<Prediction> {
         let updates = self.trips.get(key.trip_id)?;
         let near = key.scheduled_epoch.abs_diff(now) <= UNDATED_RANGE_SECS;
@@ -173,7 +176,8 @@ impl Snapshot {
                     if trip.cancelled {
                         Prediction::Cancelled { has_data: true }
                     } else {
-                        Prediction::Unknown
+                        propagated_delay(trip, key.stop_sequence)
+                            .map_or(Prediction::Unknown, Prediction::Delayed)
                     }
                 })
             })
@@ -191,9 +195,26 @@ fn find_stop<'a>(
         .or_else(|| {
             stops
                 .clone()
-                .find(|stop| stop.stop_id.as_deref() == Some(key.stop_id))
+                // A trip can call at a stop twice, so the ID counts only when the
+                // feed does not say which call it means.
+                .find(|stop| {
+                    stop.stop_sequence.is_none() && stop.stop_id.as_deref() == Some(key.stop_id)
+                })
         })
         .map(|stop| stop.prediction)
+}
+
+/// OVapi lists only the stops around a vehicle's position. GTFS-Realtime defines
+/// that the last known delay then applies to the rest of the trip.
+fn propagated_delay(trip: &TripUpdate, stop_sequence: i64) -> Option<i64> {
+    trip.stops
+        .iter()
+        .rev()
+        .find(|stop| {
+            stop.stop_sequence
+                .is_some_and(|listed| listed < stop_sequence)
+        })?
+        .onward_delay
 }
 
 /// Accepts `YYYYMMDD`, as GTFS prescribes, and `YYYY-MM-DD`.
@@ -203,7 +224,8 @@ fn parse_date(text: &str) -> Option<Date> {
         .ok()
 }
 
-/// A delay carries over to later stops until a stop reports its own data.
+/// A delay carries over to later stops until a stop reports its own data or
+/// "no data". Skipped stops do not interrupt it.
 fn stop_updates(mut updates: Vec<proto::StopTimeUpdate>, cancelled: bool) -> Vec<StopUpdate> {
     updates.sort_by_key(|update| update.stop_sequence.map_or(1 << 31, u64::from));
     let mut carried_delay = None;
@@ -212,37 +234,34 @@ fn stop_updates(mut updates: Vec<proto::StopTimeUpdate>, cancelled: bool) -> Vec
         .map(|update| {
             let relationship = update.schedule_relationship.unwrap_or_default();
             let no_data = relationship == STOP_NO_DATA;
-            if no_data {
-                carried_delay = None;
-            }
+            let skipped = relationship == STOP_SKIPPED;
             let has_value =
                 |event: &proto::StopTimeEvent| event.time.or(event.delay.map(i64::from)).is_some();
             let event = update
                 .departure
                 .filter(has_value)
-                .or(update.arrival.filter(has_value))
-                .unwrap_or_default();
-            let mut delay = event.delay.map(i64::from);
-            if delay.is_some() {
-                carried_delay = delay;
-            } else if event.time.is_none() {
-                delay = carried_delay;
+                .or(update.arrival.filter(has_value));
+            if no_data {
+                carried_delay = None;
+            } else if let Some(event) = event.as_ref().filter(|_| !skipped) {
+                carried_delay = event.delay.map(i64::from);
             }
             let prediction = if cancelled {
                 Prediction::Cancelled { has_data: !no_data }
-            } else if relationship == STOP_SKIPPED {
+            } else if skipped {
                 Prediction::Skipped
             } else if no_data {
                 Prediction::NoData
-            } else if let Some(time) = event.time {
+            } else if let Some(time) = event.and_then(|event| event.time) {
                 Prediction::ExpectedAt(time)
             } else {
-                delay.map_or(Prediction::Unknown, Prediction::Delayed)
+                carried_delay.map_or(Prediction::Unknown, Prediction::Delayed)
             };
             StopUpdate {
                 stop_sequence: update.stop_sequence.map(i64::from),
                 stop_id: update.stop_id.filter(|id| !id.is_empty()),
                 prediction,
+                onward_delay: carried_delay,
             }
         })
         .collect()
@@ -307,6 +326,53 @@ mod tests {
             Some(Prediction::Delayed(60))
         );
         assert_eq!(snapshot.lookup(key(23, 86_400 + 3600), 0), None);
+    }
+
+    #[test]
+    fn delays_carry_on_to_stops_the_feed_leaves_out() {
+        let stop = |sequence, relationship, delay: Option<i32>| proto::StopTimeUpdate {
+            stop_sequence: Some(sequence),
+            stop_id: Some("S".into()),
+            schedule_relationship: relationship,
+            departure: delay.map(|delay| proto::StopTimeEvent {
+                delay: Some(delay),
+                time: None,
+            }),
+            ..Default::default()
+        };
+        let updates = vec![
+            stop(2, None, Some(60)),
+            stop(5, Some(STOP_SKIPPED), Some(0)),
+            stop(8, Some(STOP_NO_DATA), Some(0)),
+            stop(11, None, Some(-30)),
+        ];
+        let trip = TripUpdate {
+            start_date: Some(date(2026, 12, 22)),
+            cancelled: false,
+            stops: stop_updates(updates, false),
+        };
+        let mut snapshot = Snapshot::default();
+        snapshot.trips.insert("t".into(), vec![trip]);
+        for (stop_sequence, expected) in [
+            (1, Prediction::Unknown),
+            (2, Prediction::Delayed(60)),
+            (3, Prediction::Delayed(60)),
+            (5, Prediction::Skipped),
+            (6, Prediction::Delayed(60)),
+            (8, Prediction::NoData),
+            (9, Prediction::Unknown),
+            (40, Prediction::Delayed(-30)),
+        ] {
+            let key = DepartureKey {
+                stop_sequence,
+                ..key(22, 0)
+            };
+            assert_eq!(
+                snapshot.lookup(key, 0),
+                Some(expected),
+                "stop {stop_sequence}"
+            );
+        }
     }
 
     #[test]

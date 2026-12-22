@@ -15,7 +15,7 @@ Status on 2026-12-22: all endpoints and the builder are implemented and tested. 
 
 ## Verified
 
-- 32 automated tests, Clippy without warnings, `cargo audit` without findings.
+- 34 automated tests, Clippy without warnings, `cargo audit` without findings.
 - 177 recorded Python responses, compared except for the differences listed in API_REFERENCE.md.
 - 248 requests on the real database gave no unexplained differences (two runs of `compare_live.py`).
 - A full Rust build is row for row identical to the existing Python-built database.

@@ -11,6 +11,9 @@ Build the database once. This downloads about 250 MB and writes about 1.6 GB to 
 cargo run --release -- --build
 ```
 
+**Rebuild every day or two.** OVapi renumbers trips when it publishes a new timetable, and live updates
+only match the current one. With an old timetable, departures fall back to "Scheduled · no live update".
+
 The server starts when the build is done. Afterwards, start it without `--build`:
 
 ```console
@@ -20,8 +23,8 @@ cargo run --release
 | Option | Meaning |
 |---|---|
 | `--web` | Serve the web page at `/` |
-| `--build` | Rebuild the database, then start |
-| `--force-download` | With `--build`: fetch a new timetable instead of reusing the last download |
+| `--build` | Fetch a newer timetable if there is one, rebuild the database, then start |
+| `--force-download` | With `--build`: download the timetable even if the local copy is current |
 | `--host`, `--port` | Address and port; default `0.0.0.0` and `8001` |
 
 Settings are listed in [.env.example](.env.example). On a Raspberry Pi set `BUILD_MODE=safe`.

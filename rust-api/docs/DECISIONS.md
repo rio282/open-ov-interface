@@ -16,4 +16,6 @@ Approved by the project owner on 2026-12-22 (D1–D5) or made during implementat
 | D10 | On HTTP 429/503 honour `Retry-After`; otherwise back off exponentially up to 15 minutes. | OVapi returned 429 during discovery after a few closely spaced requests. |
 | D11 | `last_error` in the status endpoint is a short category, not raw exception text. Details go to the log. | Avoids leaking internals. |
 | D12 | Web assets are embedded in the binary. | Single-file deployment. |
+| D14 | `--build` downloads the timetable when OVapi has a newer one; Python reused any existing file. | Trip numbers change between timetables. With a nine-day-old one, 39% of live trips no longer matched, including nearly all of GVB. |
+| D15 | Carry the last known delay on to stops the feed does not list. | Required by GTFS-Realtime. In one feed, 18,955 of 24,871 stops due within the hour on live trips were not listed. |
 | D13 | The OpenAPI document is a static file taken from the Python app. | Small, stable API; a test checks that every documented path is served. |

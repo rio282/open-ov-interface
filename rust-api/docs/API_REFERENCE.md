@@ -35,6 +35,10 @@ Approved fixes:
 - Trips of the previous service day are shown after midnight, and count as earlier departures of today.
 - Live data applies only to the service day it was published for.
 
+- A known delay applies to all later stops of the trip, as GTFS-Realtime prescribes. Python showed
+  `no_prediction` there. OVapi lists only the stops around a vehicle, so this affects most live departures.
+- In the web page, each page of earlier departures is added above the previous one instead of below it.
+
 Side effects of the rewrite:
 
 - `cached_keys` in the status is lower, because the copies that caused the leak are gone.

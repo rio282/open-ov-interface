@@ -291,7 +291,8 @@
 
     function addDepartureRow(
         item,
-        targetId = 'departureResults'
+        targetId = 'departureResults',
+        atTop = false
     ) {
         const row = document.createElement('div');
 
@@ -387,7 +388,11 @@
 
         row.append(time, line, info, date);
 
-        requireElement(targetId).appendChild(row);
+        if (atTop) {
+            requireElement(targetId).prepend(row);
+        } else {
+            requireElement(targetId).appendChild(row);
+        }
     }
 
     function renderDepartures(data, append = false) {
@@ -516,8 +521,10 @@
 
             const oldRows = data.departures;
 
-            oldRows.forEach(item =>
-                addDepartureRow(item, 'earlierResults')
+            // Each page is older than the previous one, so it goes on top.
+            // Adding its rows last to first keeps them in time order.
+            [...oldRows].reverse().forEach(item =>
+                addDepartureRow(item, 'earlierResults', true)
             );
 
             if (oldRows.length) {
